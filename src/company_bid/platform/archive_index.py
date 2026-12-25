@@ -57,7 +57,9 @@ def archive_documents(rows, *, formats=frozenset({"png", "jpeg"}), include_outsi
     for gid, members in sorted(grouped.items()):
         members.sort(key=lambda row: (row["name"], f"{row['material_id']}-{row['version']}"))
         first = members[0]
-        if len(members) == 1 and first["source_metadata"].get("basis") not in {"bulk_archive_ingest", "archive_assistant_intake", "contract_drive_sync"}:
+        if len(members) == 1 and first["source_metadata"].get("basis") not in {
+            "bulk_archive_ingest", "archive_assistant_intake", "contract_drive_sync", "standalone_audit_harvest"
+        }:
             gid = f"library-image-{first['material_id']}-{first['version']}"
         title = first["group_title"] or first["name"]
         if first["category"] == "business_license":
@@ -400,7 +402,7 @@ def company_archive_summary(library, actor_id):
                 cached = _SUMMARY_CACHE.get(library)
                 if cached is not None and cached[0] == version:
                     return cached[1]
-        groups, evidence = archive_documents(active_material_rows(connection))
+        groups, evidence = archive_documents(active_material_rows(connection), formats=ARCHIVE_SEARCH_FORMATS)
         overrides = archive_overrides(connection, package_hashes(groups, evidence))
     summary = package_index(groups, evidence, overrides, build_lexical=False).summary()
     if version is not None:

@@ -1673,3 +1673,175 @@ def test_bundle_images_to_pdf_is_byte_deterministic(monkeypatch, tmp_path):
         size_bytes=len(pdf1),
     )
     assert detect_type(incoming, OTHER_FORMATS) == "pdf"
+
+
+def test_harvest_sanitizes_ocr_markup_rejects_junk_titles_and_carries_rich_metadata(tmp_path: Path):
+    store = LocalStore(tmp_path / "store")
+    pdf_bytes = _make_pdf([
+        "2025年度财务审计报告 封面",
+        "2025年度财务审计报告 审计意见",
+        "业绩合同首页",
+        "业绩合同签署页",
+        "垃圾页",
+        "付春辉 证书与社保页",
+    ])
+    ref = store.put_bytes(uuid4().hex, "bid.pdf", pdf_bytes)
+    case_row = {"case_id": "case-clean", "owner_user_id": "user-1", "title": "测试审标项目"}
+    audit_row = {
+        "case_id": "case-clean",
+        "audit_id": "aud-clean",
+        "source_storage_key": ref["path"],
+        "original_filename": "测试成品标书.pdf",
+        "proof_audit_json": {
+            "ocr": {"status": "completed"},
+            "qualifications": [
+                {
+                    "doc_label": "2025年度财务审计报告（山东东信会计师事务所）",
+                    "location": "第1-2页",
+                    "status": "pass",
+                    "redacted_excerpt": "山东东信会计师事务所出具2025年度标准无保留意见审计报告。",
+                }
+            ],
+            "performance": {
+                "items": [
+                    {
+                        "title": "<|ref|>text<|/ref|><|box|>[[277,290,420,305]]<|/box|> 工程付款的确认;",
+                        "locations": ["第5页"],
+                        "verdict": "preliminary_pass",
+                    },
+                    {
+                        "title": "167",
+                        "locations": ["第5页"],
+                        "verdict": "preliminary_pass",
+                    },
+                    {
+                        "title": "西部管道乌鲁木齐分公司阴保智慧化改造项目（项目经理业绩）",
+                        "client": "国家管网集团联合管道有限责任公司西部分公司",
+                        "effective_amount_wan": 116.2,
+                        "effective_date": "2025-04-10",
+                        "locations": ["第3-4页（合同首页与签署页）"],
+                        "proof_types": ["contract", "acceptance"],
+                        "scope_reason": "区域阴极保护智慧化改造施工及调试",
+                        "verdict": "preliminary_pass",
+                    },
+                ]
+            },
+            "personnel": [
+                {
+                    "name": "付春辉",
+                    "role": "项目经理",
+                    "location": "第6页",
+                    "proof_locations": [
+                        "2.项目经理及技术负责人资质证明（项目经理—付春辉）二级建造师注册证书 第6页",
+                        "2.项目经理及技术负责人资质证明（项目经理—付春辉）AMPP CP2证书 第6页",
+                        "2.项目经理及技术负责人资质证明（付春辉中级职称证书） 第6页",
+                        "2.项目经理及技术负责人资质证明 劳动合同 第6页",
+                    ],
+                    "notes": ["已核对 3 项证书、9 个月社保、劳动合同，未见明显冲突"],
+                    "ss_months": ["2026-03", "2026-11"],
+                    "matched_cert_count": 3,
+                    "status": "pass",
+                }
+            ],
+        },
+    }
+    db = FakeDB(case_row=case_row, audit_row=audit_row, actor={"user_id": "user-1", "role": "superadmin"})
+    library = FakeLibrary(tmp_path, db, store=store)
+
+    prev = preview_audit_harvest(db, store, "user-1", "case-clean", "aud-clean")
+    titles = [it["title"] for it in prev["items"]]
+    assert "西部管道乌鲁木齐分公司阴保智慧化改造项目" in titles
+    assert all("<|ref|>" not in t and t != "167" for t in titles)
+    skipped_titles = [s["title"] for s in prev["skipped_items"]]
+    assert any("167" in t for t in skipped_titles)
+    assert any("工程付款" in t for t in skipped_titles)
+
+    res = commit_audit_harvest(db, library, "user-1", "case-clean", "aud-clean")
+    assert res["error_count"] == 0
+    assert res["created_count"] == 3
+    by_cat = {c["values"].category: c["values"] for c in library.calls}
+    assert by_cat["financial_audit"].structured_facts["audit_year"] == "2025"
+    assert "标准无保留意见" in by_cat["financial_audit"].structured_facts["remarks"]
+
+    perf_val = by_cat["performance_contract"]
+    assert perf_val.name == "西部管道乌鲁木齐分公司阴保智慧化改造项目"
+    assert "项目经理业绩" in perf_val.tags
+    assert perf_val.structured_facts["has_contract_stamp"] is True
+    assert "阴极保护" in perf_val.structured_facts["service_scope"]
+
+    pers_val = by_cat["personnel_social_security"]
+    assert pers_val.structured_facts["has_labor_contract"] is True
+    assert pers_val.structured_facts["certificate_level"] == "中级"
+    cert_str = pers_val.structured_facts["certificate_name"]
+    assert "二级建造师注册证书" in cert_str and "AMPP CP2证书" in cert_str
+
+
+def test_logical_dedup_collapses_audit_years_cert_parentheticals_and_contract_tails():
+    # All 2025 financial audit variants collapse to one canonical key
+    k_base = _logical_dedup_key("qualification", "financial_audit", "2025年度财务审计报告")
+    for variant in (
+        "2025年度财务审计报告（山东东信会计师事务所）",
+        "2025年度财务审计报告（含审计意见及财务报表）",
+        "2025年度财务审计报告（审计意见页）",
+        "2025年度财务审计报告（审计报告意见页）",
+    ):
+        assert _logical_dedup_key("qualification", "financial_audit", variant) == k_base
+
+    # Qualification certificates with ISO edition or正本/grade parentheticals collapse cleanly
+    assert (
+        _logical_dedup_key("qualification", "qualification_certificate", "质量管理体系认证证书（ISO9001:2015）", valid_through="2027-03-31")
+        == _logical_dedup_key("qualification", "qualification_certificate", "质量管理体系认证证书", valid_through="2027-03-31")
+    )
+    assert (
+        _logical_dedup_key("qualification", "qualification_certificate", "中国腐蚀控制资质证书（壹级）", valid_through="2028-07-25")
+        == _logical_dedup_key("qualification", "qualification_certificate", "中国腐蚀控制资质证书（正本，资质等级：壹级）", valid_through="2028-07-25")
+    )
+
+    # Performance contracts with/without trailing generic contract-type suffix or (项目经理业绩) collapse cleanly
+    assert (
+        _logical_dedup_key(
+            "performance", "performance_contract",
+            "云南输油二部外检测阴极保护整改项目建设工程施工合同",
+            client_name="国家管网华南分公司", amount_wan=48.9202,
+        )
+        == _logical_dedup_key(
+            "performance", "performance_contract",
+            "云南输油二部外检测阴极保护整改项目",
+            client_name="国家管网华南分公司", amount_wan=48.9202,
+        )
+    )
+    assert (
+        _logical_dedup_key("performance", "performance_contract", "西部管道乌鲁木齐分公司阴保改造项目（项目经理业绩）")
+        == _logical_dedup_key("performance", "performance_contract", "西部管道乌鲁木齐分公司阴保改造项目")
+    )
+
+
+def test_batch_preview_prefers_full_financial_audit_over_opinion_excerpt(tmp_path: Path):
+    store = LocalStore(tmp_path / "shared-store")
+    short_pdf = _make_pdf(["2025年度财务审计报告意见页"])
+    full_pdf = _make_pdf([f"2025年度财务审计报告 第{i}页" for i in range(1, 11)])
+    c_new, a_new = _add_batch_case(
+        store, case_id="case_excerpt", audit_id="aud_excerpt", case_title="较新标书（仅意见页）",
+        filename="excerpt.pdf", blob=short_pdf,
+        proof={"ocr": {"status": "completed"}, "qualifications": [
+            {"doc_label": "2025年度财务审计报告（审计意见页）", "location": "第1页", "status": "pass"}
+        ]},
+        updated_at="2026-02-01T00:00:00+00:00",
+    )
+    c_old, a_old = _add_batch_case(
+        store, case_id="case_full", audit_id="aud_full", case_title="较早标书（完整10页）",
+        filename="full.pdf", blob=full_pdf,
+        proof={"ocr": {"status": "completed"}, "qualifications": [
+            {"doc_label": "2025年度财务审计报告", "location": "第1-10页", "status": "pass"}
+        ]},
+        updated_at="2026-01-15T00:00:00+00:00",
+    )
+    db = FakeBatchDB({"user_id": "user-1", "role": "superadmin"}, [c_new, c_old], [a_new, a_old])
+    res = preview_audit_harvest_batch(db, store, "user-1", [("case_excerpt", "aud_excerpt"), ("case_full", "aud_full")])
+    by_case = {it["case_id"]: it for it in res["items"]}
+    assert by_case["case_full"]["recommended"] is True
+    assert by_case["case_full"]["same_logical_in_batch"] is False
+    assert by_case["case_excerpt"]["recommended"] is False
+    assert by_case["case_excerpt"]["same_logical_in_batch"] is True
+    assert "完整" in by_case["case_excerpt"]["same_logical_note"]
+

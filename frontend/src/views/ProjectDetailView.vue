@@ -4,7 +4,7 @@ import { useRoute, useRouter } from 'vue-router';
 import { Checkbox } from 'ant-design-vue';
 import { api, ApiError, IdempotentKeyTracker } from '@/api/client';
 import type {
-  InputPurpose, ProjectInputItem, ProjectSummary, RunSummary, WriteScope,
+  InputPurpose, LibraryHealth, ProjectInputItem, ProjectSummary, RunSummary, WriteScope,
 } from '@/api/types';
 import { useAuth } from '@/stores/auth';
 import { useToast } from '@/stores/toast';
@@ -30,6 +30,7 @@ const projectId = computed(() => String(route.params.projectId || ''));
 const project = ref<ProjectSummary | null>(null);
 const inputs = ref<ProjectInputItem[]>([]);
 const runs = ref<RunSummary[]>([]);
+const libraryHealth = ref<LibraryHealth | null>(null);
 const loading = ref(true);
 const loadError = ref('');
 
@@ -148,6 +149,31 @@ const deleteBlockedReason = computed(() => {
   return '';
 });
 
+const archiveNotice = computed(() => {
+  const counts = libraryHealth.value?.counts;
+  if (!counts) return null;
+  if (counts.active === 0) {
+    return {
+      tone: 'warning' as const,
+      title: counts.pending_review > 0
+        ? `当前公司档案库有 ${counts.pending_review} 份待审核资料尚未启用（已启用 0 份）`
+        : '当前公司档案库暂无已启用档案',
+      detail: 'AI 写标仅检索已启用的证照、业绩与人员档案；建议先前往公司档案中心审核启用，再生成标书以自动匹配和附原件。',
+    };
+  }
+  if (counts.pending_review > 0 || counts.expired_active > 0) {
+    const parts: string[] = [`已启用 ${counts.active} 份`];
+    if (counts.pending_review > 0) parts.push(`另有 ${counts.pending_review} 份待审核未启用`);
+    if (counts.expired_active > 0) parts.push(`${counts.expired_active} 份已过有效期将自动跳过`);
+    return {
+      tone: 'info' as const,
+      title: `公司档案库状态：${parts.join(' · ')}`,
+      detail: '写标仅使用有效期内的已启用档案；若刚从成品审标沉淀了新资料，可先前往启用。',
+    };
+  }
+  return null;
+});
+
 async function loadWorkspace() {
   loading.value = true;
   loadError.value = '';
@@ -155,12 +181,14 @@ async function loadWorkspace() {
     const proj = await api.getProject(projectId.value);
     project.value = proj;
     const owner = proj.owner_user_id === user.value?.user_id;
-    const [runList, inputList] = await Promise.all([
+    const [runList, inputList, health] = await Promise.all([
       api.listRuns(projectId.value),
       owner ? api.listProjectInputs(projectId.value) : Promise.resolve([]),
+      owner ? api.getLibraryHealth().catch(() => null) : Promise.resolve(null),
     ]);
     runs.value = runList;
     inputs.value = inputList;
+    libraryHealth.value = health;
     if (!owner && activeProjectTab.value === 'create') {
       activeProjectTab.value = 'runs';
     }
@@ -658,6 +686,25 @@ onMounted(loadWorkspace);
               @summary-change="(s) => { preRunSummary = s; }"
             />
           </div>
+        </div>
+
+        <!-- Company Archive Readiness Banner (prevents silent 0-active / pending-review trap) -->
+        <div
+          v-if="archiveNotice"
+          class="archive-readiness-strip"
+          :class="archiveNotice.tone === 'warning' ? 'is-warning' : 'is-info'"
+          data-testid="archive-readiness-banner"
+        >
+          <div class="archive-readiness-body">
+            <Icon name="alert" :size="15" />
+            <div>
+              <div class="archive-readiness-title">{{ archiveNotice.title }}</div>
+              <div class="archive-readiness-detail">{{ archiveNotice.detail }}</div>
+            </div>
+          </div>
+          <RouterLink to="/company" class="btn btn-secondary btn-sm">
+            前往公司档案中心 →
+          </RouterLink>
         </div>
 
         <!-- Step 2: Start Generation Action Bar (one-click zero-friction default) -->
@@ -1215,5 +1262,49 @@ onMounted(loadWorkspace);
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+.archive-readiness-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+}
+
+.archive-readiness-strip.is-warning {
+  border-color: #f3c48f;
+  background: #fff8ee;
+  color: #7c4200;
+}
+
+.archive-readiness-strip.is-info {
+  border-color: var(--border-hairline);
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+}
+
+.archive-readiness-body {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  flex: 1;
+  min-width: 240px;
+}
+
+.archive-readiness-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: inherit;
+}
+
+.archive-readiness-detail {
+  font-size: 12px;
+  margin-top: 2px;
+  opacity: 0.9;
 }
 </style>

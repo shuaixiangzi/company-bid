@@ -495,6 +495,8 @@ class Knowledge:
             path = Path(manifest_path)
             manifest = json.loads(path.read_text("utf-8-sig"))
             self.ocr_root = path.parent / "company-ocr-runtime"
+            self.rendered_evidence_root = path.parent / "rendered-evidence-runtime"
+            self._verified_pdf_cache: set[tuple[str, str]] = set()
             if manifest["schema_version"] != 1:
                 raise EvidenceError("证据清单版本不受支持。")
             self.pdf_row = manifest["pdf"]
@@ -677,10 +679,12 @@ class Knowledge:
         return [row for row in self.ocr if row["source_sha256"] == sha256 and row.get("page") == page]
 
     def _company_ocr_rows(self, row):
-        historical = self._ocr(row["sha256"])
+        pdf_page = row.get("pdf_page")
+        historical = self._ocr(row["sha256"], page=pdf_page)
         if historical:
             return historical
-        binding = self.ocr_root / "by-image" / (row["sha256"] + ".json")
+        cache_key = f"{row['sha256']}-p{int(pdf_page):04d}" if pdf_page is not None else row["sha256"]
+        binding = self.ocr_root / "by-image" / (cache_key + ".json")
         if not binding.is_file():
             return []
         from company_bid.storage import LocalStore
@@ -689,14 +693,74 @@ class Knowledge:
         run_id = json.loads(binding.read_text("utf-8"))["run_id"]
         snapshot = store.read_state(run_id)
         if snapshot["status"] != "succeeded":
-            return [{"status": "ocr_unresolved", "locator": "full_image", "image_sha256": row["sha256"],
+            return [{"status": "ocr_unresolved",
+                     "locator": f"pdf/page[{int(pdf_page)}]" if pdf_page is not None else "full_image",
+                     "image_sha256": row["sha256"],
                      "provider": "deepseek_official_ocr", "text": ""}]
         output = store.read_json(snapshot["nodes"][0]["output_ref"])["data"]
-        if output["source_sha256"] != row["sha256"] or output["image_sha256"] != row["sha256"]:
-            raise EvidenceError("历史 OCR 的原图绑定完整性失败。")
+        if pdf_page is None:
+            if output["source_sha256"] != row["sha256"] or output["image_sha256"] != row["sha256"]:
+                raise EvidenceError("历史 OCR 的原图绑定完整性失败。")
+        else:
+            if output["source_sha256"] != row["sha256"] or output.get("locator") != f"pdf/page[{int(pdf_page)}]":
+                raise EvidenceError("历史 OCR 的原图绑定完整性失败。")
         if hashlib.sha256(store.read_bytes(output["raw_ref"])).hexdigest() != output["response_sha256"]:
             raise EvidenceError("历史 OCR 的原响应完整性失败。")
         return [output]
+
+    def _render_company_pdf_page(self, row) -> tuple[Path, bytes]:
+        pdf_page = int(row["pdf_page"])
+        pdf_path = Path(row["path"])
+        expected_sha = row["sha256"]
+        cache_key = (str(pdf_path), expected_sha)
+        if cache_key not in self._verified_pdf_cache:
+            try:
+                with pdf_path.open("rb") as stream:
+                    actual_sha = hashlib.file_digest(stream, "sha256").hexdigest()
+            except OSError:
+                raise EvidenceError("冻结证据文件不可读。") from None
+            if actual_sha != expected_sha:
+                raise EvidenceError("冻结证据文件完整性失败。")
+            self._verified_pdf_cache.add(cache_key)
+        target = self.rendered_evidence_root / f"{expected_sha[:24]}-p{pdf_page:04d}.png"
+        if target.is_file():
+            try:
+                cached = target.read_bytes()
+                if cached:
+                    return target, cached
+            except OSError:
+                pass
+        self.rendered_evidence_root.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(f".tmp-{os.getpid()}-{pdf_page}-{os.urandom(4).hex()}.png")
+        try:
+            with pypdfium2.PdfDocument(str(pdf_path)) as doc:
+                if not (1 <= pdf_page <= len(doc)):
+                    raise EvidenceError("公司 PDF 证明页码超出原件范围。")
+                with closing(doc[pdf_page - 1]) as page:
+                    w, h = page.get_size()
+                    scale = max(0.5, min(160.0 / 72.0, 2400.0 / max(w, h, 1.0)))
+                    with closing(page.render(scale=scale)) as bitmap:
+                        with bitmap.to_pil() as rendered:
+                            rgb = rendered.convert("RGB")
+                            rw, rh = rgb.size
+                            if rw * rh > 18_000_000:
+                                shrink = math.sqrt(18_000_000 / float(rw * rh))
+                                rgb = rgb.resize(
+                                    (max(1, int(rw * shrink)), max(1, int(rh * shrink))),
+                                    Image.Resampling.LANCZOS,
+                                )
+                            buf = io.BytesIO()
+                            rgb.save(buf, format="PNG", compress_level=3)
+                            png_bytes = buf.getvalue()
+            tmp.write_bytes(png_bytes)
+            os.replace(tmp, target)
+            return target, png_bytes
+        except EvidenceError:
+            tmp.unlink(missing_ok=True)
+            raise
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise EvidenceError("公司 PDF 证明页渲染失败。") from None
 
     def _read_official_company_ocr(self, row):
         from company_bid.material_deepseek_ocr import engine_fingerprint, recognize
@@ -704,7 +768,9 @@ class Knowledge:
         from company_bid.storage import process_lock
 
         sha256 = row["sha256"]
-        binding = self.ocr_root / "by-image" / (sha256 + ".json")
+        pdf_page = row.get("pdf_page")
+        cache_key = f"{sha256}-p{int(pdf_page):04d}" if pdf_page is not None else sha256
+        binding = self.ocr_root / "by-image" / (cache_key + ".json")
         binding.parent.mkdir(parents=True, exist_ok=True)
         with process_lock(binding.with_suffix(".lock")):
             if prior := self._company_ocr_rows(row):
@@ -720,18 +786,28 @@ class Knowledge:
             if not 15 < len(key) < 512 or any(char.isspace() for char in key):
                 raise EvidenceError("官网 OCR 凭据格式无效。")
             key_name = "DSH_BID_INTERNAL_OCR_KEY"
-            self.evidence_image(row["evidence_id"])
+            if pdf_page is not None:
+                rendered_path, png_bytes = self._render_company_pdf_page(row)
+                target_image_path = str(rendered_path)
+                target_image_sha = hashlib.sha256(png_bytes).hexdigest()
+                locator = f"pdf/page[{int(pdf_page)}]"
+            else:
+                self.evidence_image(row["evidence_id"])
+                target_image_path = row["path"]
+                target_image_sha = sha256
+                locator = "full_image"
             options = {"engine": "deepseek_ocr", "auth_env": key_name, "max_attempts": 1, "max_run_calls": 1,
                        "max_run_usd": "0.0015", "reserve_usd_per_page": "0.0015", "timeout_seconds": 75}
             options["expected_engine_fingerprint"] = engine_fingerprint(options)
-            identity = {"source_id": row["source_id"], "source_sha256": sha256, "target": "full_image",
-                        "image_sha256": sha256, "crop_box_normalized": None, "rotate_clockwise": 0,
+            identity = {"source_id": row["source_id"], "source_sha256": sha256, "target": locator,
+                        "image_sha256": target_image_sha, "crop_box_normalized": None, "rotate_clockwise": 0,
                         "usage_scope": "bid_comparison_evidence_reading"}
 
             def transcribe(ctx, initial):
-                result = recognize(ctx, image_path=row["path"], image_sha256=sha256, identity=initial, options=options)
-                return {"status": result["reading_status"], "source_sha256": sha256, "image_sha256": sha256,
-                        "locator": "full_image", "provider": result["provider"], "text": result["text"],
+                result = recognize(ctx, image_path=target_image_path, image_sha256=target_image_sha,
+                                   identity=initial, options=options)
+                return {"status": result["reading_status"], "source_sha256": sha256, "image_sha256": target_image_sha,
+                        "locator": locator, "provider": result["provider"], "text": result["text"],
                         "response_sha256": result["response_raw_sha256"], "raw_ref": result["response_raw_ref"],
                         "billing": result["billing"], "usage": result["usage"]}
 
@@ -1414,7 +1490,7 @@ class Knowledge:
         return _window(hits, offset, limit)
 
     def _evidence_header(self, row):
-        return {**_public(row, "evidence_id", "source_id", "group_id", "title", "category", "page_index", "sha256"),
+        return {**_public(row, "evidence_id", "source_id", "group_id", "title", "category", "page_index", "pdf_page", "page_role", "sha256"),
                 "catalog_hint": row.get("description", ""),
                 "ocr_available": any(match["text"].strip() for match in self._company_ocr_rows(row))}
 
@@ -1471,6 +1547,9 @@ class Knowledge:
         row = _fetch(self.evidence, evidence_id, "公司原件")
         if row["group_id"] in self._departed_groups:
             raise EvidenceError("已离职人员档案不可用作投标证明。")
+        if row.get("pdf_page") is not None:
+            _, png_bytes = self._render_company_pdf_page(row)
+            return png_bytes, "image/png"
         return _bytes(row), row["mime_type"]
 
     def _company_group(self, group_id, offset=0, limit=12):

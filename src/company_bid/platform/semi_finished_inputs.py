@@ -111,20 +111,29 @@ def proof_groups(sources, attachments):
         ordered = sorted(items, key=_proof_item_sort_key if multi_source else (lambda entry: entry[0].get("page_index") or 1))
         for seq_idx, (row, src, category) in enumerate(ordered, 1):
             suffix = Path(row["path"]).suffix.lower()
-            media = "image/png" if suffix == ".png" else "image/jpeg" if suffix in {".jpg", ".jpeg"} else None
+            pdf_page = row.get("pdf_page")
+            if pdf_page is not None and suffix == ".pdf":
+                media = "image/png"
+            else:
+                media = "image/png" if suffix == ".png" else "image/jpeg" if suffix in {".jpg", ".jpeg"} else None
             if media is None:
                 raise ProviderFailure("SEMI_FINISHED_EVIDENCE_FORMAT")
             summary = src.get("library_summary", "")
             description = " | ".join(item for item in (summary, row.get("description", "")) if item)
+            locator = f"pdf/page[{int(pdf_page)}]" if pdf_page is not None else src["locator"]
             image = {**{key: row[key] for key in ("title", "path", "sha256")},
                      "evidence_id": row["attachment_id"], "source_id": src["source_id"],
-                     "source_sha256": src["sha256"], "locator": src["locator"], "group_id": gid,
+                     "source_sha256": src["sha256"], "locator": locator, "group_id": gid,
                      "category": category, "mime_type": media, "description": description,
                      "page_index": seq_idx if multi_source else (row.get("page_index") or 1)}
+            if pdf_page is not None:
+                image["pdf_page"] = int(pdf_page)
             if src.get("library_structured_facts"):
                 image["structured_facts"] = src["library_structured_facts"]
                 if src["library_structured_facts"].get("page_role"):
                     image["page_role"] = str(src["library_structured_facts"]["page_role"])
+            if row.get("page_role"):
+                image["page_role"] = str(row["page_role"])
             if "发票" in str(image.get("page_role") or "") or "发票" in str(row.get("title") or ""):
                 image["contains_invoice_unit_prices"] = True
             if "分项报价" in str(image.get("page_role") or ""):
@@ -457,18 +466,49 @@ def freeze_inputs(ctx, data, work, guard, *, backend=None, credential=None, on_p
     attachments = list(intake["attachments"])
     selections = [item for item in intake["evidence_selections"]
                   if source_ids[item["source_id"]].get("library_category") != "technical_reference"]
+    selected_sids = {item["source_id"] for item in selections}
     if selections:
         for item in selections:
             verified_path(source_ids[item["source_id"]], root)
         converted = prepare_evidence(ctx, sources, selections, root)
         sources.extend(converted["sources"])
         attachments.extend(converted["attachments"])
+    for src in list(sources):
+        lazy_pages = src.get("library_lazy_pdf_pages")
+        if (not lazy_pages or src["source_id"] in selected_sids
+                or src.get("library_category") == "technical_reference"):
+            continue
+        gid = src.get("library_group_id") or src["source_id"]
+        total_p = len(lazy_pages)
+        title = "营业执照" if src.get("library_category") == "business_license" else src["title"]
+        for entry in lazy_pages:
+            pno = int(entry["page"])
+            role_hint = str(entry.get("page_role") or "").strip()
+            desc = f"固定资料库 PDF 原件（第{pno}/{total_p}页" + (f"：{role_hint}" if role_hint else "") + "）。"
+            attachments.append({
+                "attachment_id": f"{src['source_id']}-p{pno:03d}",
+                "title": title,
+                "path": src["path"],
+                "sha256": src["sha256"],
+                "source_refs": [src["source_id"]],
+                "description": desc,
+                "bundle_id": gid,
+                "page_index": pno,
+                "page_count": total_p,
+                "pdf_page": pno,
+                **({"page_role": role_hint} if role_hint else {}),
+            })
     group_rows, image_rows = proof_groups(sources, attachments)
     eager_hash = os.environ.get("COMPANY_BID_EAGER_ARCHIVE_HASH", "").strip().lower() in {"1", "true", "yes"}
     check_image = verified_path if eager_hash else verified_path_lazy
+    checked_files: set[tuple[str, str]] = set()
     for image in image_rows:
+        file_key = (image["path"], image["sha256"])
+        if file_key in checked_files:
+            continue
         guard()
         check_image(image, root)
+        checked_files.add(file_key)
 
     # Facts submitted to the profile are claims with an explicit source,
     # distinct from a model inference or an imported historical archive card.
@@ -478,6 +518,10 @@ def freeze_inputs(ctx, data, work, guard, *, backend=None, credential=None, on_p
         verified_path(source_ids[ref], root)
     facts = [{**fact, "status": "verified_company_profile"} for fact in intake["facts"]]
     overlay = verified_cards(data.get("platform_archive_cards", {}), group_rows, image_rows)
+    company_ocr_rows = [
+        row for row in (data.get("platform_archive_pdf_ocr") or [])
+        if isinstance(row, dict) and row.get("source_sha256") and row.get("text")
+    ]
     manifest = {"schema_version": 1, "main_tender": {"format": main_format, "source_id": main["source_id"]},
                 "pdf": main if main_format == "pdf" else None, "pdfs": [row for row in tender if row is not main],
                 "docx": docx, "xlsx": xlsx, "groups": group_rows, "evidence": image_rows,
@@ -485,7 +529,7 @@ def freeze_inputs(ctx, data, work, guard, *, backend=None, credential=None, on_p
                 "run_id": getattr(ctx, "run_id", ""),
                 "allow_protected_pricing_detail": bool(ctx.execution_config.get("allow_protected_pricing_detail") is True),
                 "company": intake["company"], "facts": write_json_binding(work, "facts.private.json", facts),
-                "ocr": write_json_binding(work, "ocr.private.json", [])}
+                "ocr": write_json_binding(work, "ocr.private.json", company_ocr_rows)}
     snapshot_meta = data.get("platform_library_snapshot") or {}
     if snapshot_meta.get("frozen_catalog_revision") is not None:
         manifest["frozen_catalog_revision"] = snapshot_meta["frozen_catalog_revision"]

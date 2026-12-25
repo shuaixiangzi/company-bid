@@ -52,6 +52,8 @@ class SourceRef(Contract):
         default=None, exclude_if=lambda value: value is None)
     library_personnel_roles: list[dict[str, str | int | list[int] | None]] | None = Field(
         default=None, exclude_if=lambda value: value is None)
+    library_lazy_pdf_pages: list[dict[str, str | int]] | None = Field(
+        default=None, exclude_if=lambda value: value is None)
 
 
 class Project(Contract):

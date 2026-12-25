@@ -65,10 +65,33 @@ _ROSTER_PAGE_RE = re.compile(
     r"项目管理机构人员一览|主要人员(?:情况)?表"
 )
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_OCR_COORD_BLOCK_RE = re.compile(r"<\|(?:box|det)\|>.*?<\|/(?:box|det)\|>", re.IGNORECASE | re.DOTALL)
+_OCR_MARKUP_TAG_RE = re.compile(r"<\|/?(?:ref|det|box|grounding|page)[^|>]*\|>", re.IGNORECASE)
+_MEANINGFUL_CHAR_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fffA-Za-z]")
+_PURE_NUM_PUNCT_RE = re.compile(r"^[\d\s\-_./,:;，。；：()（）【】\[\]·]+$")
+_PAREN_QUALIFIER_RE = re.compile(r"[（(][^（）()]{1,48}[）)]")
+_PM_PERF_TAG_RE = re.compile(r"(?:^【项目经理业绩】\s*|\s*[（(【]项目经理业绩[）)】]$)")
+_PERF_GENERIC_CONTRACT_SUFFIXES = (
+    "建设工程施工合同",
+    "工程施工合同",
+    "技术服务合同",
+    "技术开发合同",
+    "技术咨询合同",
+    "施工合同",
+    "服务合同",
+    "采购合同",
+    "买卖合同",
+    "委托合同",
+)
 _LOGICAL_STRIP_RE = re.compile(
     r"[\s（）()【】\[\]{}·、，,。.\-—－_：:；;/／\\|\"'“”‘’]+"
 )
 _QUAL_LOGICAL_SUFFIXES = ("副本", "正本", "扫描件")
+_CERT_HINT_RE = re.compile(
+    r"证书|资质|职称|工程师|建造师|安全(?:生产|员)|CP[L]?[1-4]|NACE|AMPP|注册|执业|上岗|特种|学历|学位|毕业",
+    re.IGNORECASE,
+)
+_NON_CERT_DOC_RE = re.compile(r"身份证|社[会]?保|参保|缴费|养老|官网查询|查询(?:页面|截图)|劳动合同|聘用合同|简历")
 _FINGERPRINT_EXCLUDED_FACT_KEYS = frozenset({"source_bid_label", "source_filename", "filename"})
 
 _PUBLIC_ITEM_FIELDS = (
@@ -242,6 +265,125 @@ def _normalize_logical_name(text: str) -> str:
     return _LOGICAL_STRIP_RE.sub("", s)
 
 
+def _has_raw_ocr_markup(text: str) -> bool:
+    return bool(_OCR_MARKUP_TAG_RE.search(str(text or "")))
+
+
+def _clean_fact_text(raw: Any, *, max_len: int = 180) -> str:
+    s = str(raw or "")
+    s = _OCR_COORD_BLOCK_RE.sub(" ", s)
+    s = _OCR_MARKUP_TAG_RE.sub(" ", s)
+    s = _CONTROL_CHARS_RE.sub(" ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s[:max_len].strip()
+
+
+def _sanitize_harvest_title(raw: str) -> str:
+    cleaned = _clean_fact_text(raw, max_len=180)
+    return cleaned.strip(" ;；:：,，.。")
+
+
+def _is_junk_harvest_title(kind: str, raw: str, cleaned: str) -> bool:
+    if _has_raw_ocr_markup(raw):
+        return True
+    if not cleaned or _PURE_NUM_PUNCT_RE.fullmatch(cleaned):
+        return True
+    meaningful = len(_MEANINGFUL_CHAR_RE.findall(cleaned))
+    if kind == "performance":
+        return meaningful < 4
+    if kind == "qualification":
+        return meaningful < 2
+    if kind == "personnel":
+        return meaningful < 2
+    return False
+
+
+def _extract_personnel_facts_from_audit(
+    ps: dict[str, Any],
+    name: str,
+    locs: list[str],
+) -> dict[str, Any]:
+    """Derive clean certificate names, title level, and labor-contract flag from audit metadata."""
+    notes = [str(n or "") for n in (ps.get("notes") or []) if n]
+    raw_sources: list[str] = []
+    for key in ("matched_certs", "certificates", "cert_names"):
+        val = ps.get(key)
+        if isinstance(val, (list, tuple)):
+            raw_sources.extend(str(x or "") for x in val if x)
+    raw_sources.extend(locs)
+    combined_all = "\n".join([*raw_sources, *notes])
+    has_labor = "劳动合同" in combined_all or "聘用合同" in combined_all
+
+    certs: list[str] = []
+    seen_norm: set[str] = set()
+    nm = str(name or "").strip()
+    for raw in raw_sources:
+        s = _clean_fact_text(raw, max_len=240)
+        if not s:
+            continue
+        candidate = ""
+        # Patterns like "2.项目经理及技术负责人资质证明（项目经理—付春辉）二级建造师注册证书"
+        # or "2.项目经理及技术负责人资质证明（付春辉NACE CP2证书）"
+        m_after = re.search(r"[）)]\s*([^（）()]{2,60})$", s)
+        if m_after and _CERT_HINT_RE.search(m_after.group(1)):
+            candidate = m_after.group(1).strip()
+        if not candidate:
+            for m_in in re.finditer(r"[（(]([^（）()]{2,60})[）)]", s):
+                inside = m_in.group(1).strip()
+                if _CERT_HINT_RE.search(inside) and not _NON_CERT_DOC_RE.search(inside):
+                    candidate = inside
+                    break
+        if not candidate and _CERT_HINT_RE.search(s) and not _NON_CERT_DOC_RE.search(s):
+            # Strip leading chapter number and take trailing segment after whitespace
+            tail = re.sub(r"^\d+(?:\.\d+)*[.、\s]*", "", s).strip()
+            parts = re.split(r"[\s·/／]+", tail)
+            for seg in reversed(parts):
+                if _CERT_HINT_RE.search(seg) and not _NON_CERT_DOC_RE.search(seg):
+                    candidate = seg.strip()
+                    break
+        if not candidate:
+            continue
+        if nm:
+            candidate = candidate.replace(nm, "").strip(" —－-·:：、")
+        candidate = re.sub(r"^(?:项目经理|技术负责人|安全负责人|安全员|施工员|技术员|现场人员)[—－\-:：\s]*", "", candidate).strip()
+        candidate = re.sub(r"第\s*\d+(?:\s*[-~～至]\s*\d+)?\s*(?:页|张附图?)", "", candidate).strip("（）() —－-·")
+        if not candidate or len(candidate) < 2 or _NON_CERT_DOC_RE.search(candidate):
+            continue
+        norm = _normalize_logical_name(candidate)
+        if norm and norm not in seen_norm:
+            seen_norm.add(norm)
+            certs.append(candidate[:48])
+
+    out: dict[str, Any] = {}
+    if has_labor:
+        out["has_labor_contract"] = True
+    if certs:
+        joined = ""
+        for cert in certs:
+            cand = f"{joined}、{cert}" if joined else cert
+            if len(cand) > 180:
+                break
+            joined = cand
+        if joined:
+            out["certificate_name"] = joined
+    # Highest professional title grade conservatively from audit locations/notes
+    for token, level in (
+        ("正高", "正高级"),
+        ("教授级高工", "正高级"),
+        ("高级工程师", "高级"),
+        ("高级职称", "高级"),
+        ("高工", "高级"),
+        ("中级工程师", "中级"),
+        ("中级职称", "中级"),
+        ("助理工程师", "初级"),
+        ("初级职称", "初级"),
+    ):
+        if token in combined_all:
+            out["certificate_level"] = level
+            break
+    return out
+
+
 def _safe_float_value(raw: Any) -> float | None:
     """Best-effort numeric conversion that tolerates dirty audit fields."""
     if raw is None or isinstance(raw, bool):
@@ -372,8 +514,14 @@ def _logical_dedup_key(
     suffix = "|" + "|".join(version_parts) if version_parts else ""
     if cat == "business_license":
         return f"business_license{suffix}"
+    if cat == "financial_audit":
+        year_match = re.search(r"(20\d{2})", unicodedata.normalize("NFKC", str(title or "")))
+        if year_match:
+            return f"financial_audit:{year_match.group(1)}年度财务审计报告{suffix}"
     if kind == "qualification":
-        norm = _normalize_logical_name(title)
+        stripped_title = _PAREN_QUALIFIER_RE.sub("", unicodedata.normalize("NFKC", str(title or ""))).strip()
+        base_title = stripped_title if len(_normalize_logical_name(stripped_title)) >= 3 else str(title or "")
+        norm = _normalize_logical_name(base_title)
         changed = True
         while changed:
             changed = False
@@ -385,7 +533,12 @@ def _logical_dedup_key(
             return f"{cat}:{norm}{suffix}"
         return None
     if kind == "performance":
-        norm = _normalize_logical_name(title)
+        base_title = _PM_PERF_TAG_RE.sub("", str(title or "")).strip() or str(title or "")
+        norm = _normalize_logical_name(base_title)
+        for contract_tail in _PERF_GENERIC_CONTRACT_SUFFIXES:
+            if norm.endswith(contract_tail) and len(norm) - len(contract_tail) >= 6:
+                norm = norm[: -len(contract_tail)]
+                break
         if len(norm) >= 4:
             return f"performance_contract:{norm}{suffix}"
         return None
@@ -1135,11 +1288,20 @@ def _build_harvest_candidates(
 
     # 1. Verified Enterprise Qualifications & Audit Reports
     for idx, q in enumerate(qualifications, 1):
-        label = str(q.get("doc_label") or "").strip()
-        if not label:
+        raw_label = str(q.get("doc_label") or "").strip()
+        if not raw_label:
             continue
         harvest_id = f"qual_{idx:02d}"
         if only_harvest_ids is not None and harvest_id not in only_harvest_ids:
+            continue
+        label = _sanitize_harvest_title(raw_label)
+        if _is_junk_harvest_title("qualification", raw_label, label):
+            skipped_items.append({
+                "harvest_id": harvest_id,
+                "kind": "qualification",
+                "title": (label or raw_label)[:180],
+                "reason": "审核结果中的证照标题包含异常识别标记或过短，已自动过滤避免污染档案库",
+            })
             continue
         loc = str(q.get("location") or "")
         blob, ext, pages, page_count, truncated, skip_reason = _extract_blob_for_item(
@@ -1156,6 +1318,18 @@ def _build_harvest_candidates(
         vt_raw = q.get("valid_through")
         vt_dt = _parse_iso_date(vt_raw) if isinstance(vt_raw, str) and vt_raw != "长期" else None
         status_str = str(q.get("status") or "unknown")
+        cat = _map_qual_category(label)
+        qual_facts: dict[str, Any] = {
+            "certificate_name": _clean_fact_text(label, max_len=160),
+            "source_bid_label": _clean_fact_text(orig_name, max_len=120),
+        }
+        excerpt_clean = _clean_fact_text(q.get("redacted_excerpt"), max_len=180)
+        if excerpt_clean:
+            qual_facts["remarks"] = excerpt_clean
+        if cat == "financial_audit":
+            year_match = re.search(r"(20\d{2})", f"{label} {excerpt_clean}")
+            if year_match:
+                qual_facts["audit_year"] = year_match.group(1)
         item = _register_media(
             harvest_id=harvest_id,
             kind="qualification",
@@ -1168,16 +1342,13 @@ def _build_harvest_candidates(
             truncated=truncated,
             filename_stem=label,
             base={
-                "category": _map_qual_category(label),
+                "category": cat,
                 "group_key": _slug_group_key("qual", label),
                 "group_title": label,
                 "audit_status": status_str,
                 "valid_through": vt_dt.isoformat() if vt_dt else (vt_raw if vt_raw == "长期" else None),
                 "summary": str(q.get("note") or ""),
-                "structured_facts": {
-                    "certificate_name": label[:160],
-                    "source_bid_label": orig_name[:120],
-                },
+                "structured_facts": qual_facts,
                 "tags": ["审标沉淀", "企业证照"],
             },
         )
@@ -1186,14 +1357,24 @@ def _build_harvest_candidates(
 
     # 2. Verified Performance Contracts
     for idx, pf in enumerate(performance_items, 1):
-        title = str(pf.get("title") or "").strip()
-        if not title:
+        raw_title = str(pf.get("title") or "").strip()
+        if not raw_title:
             continue
         harvest_id = f"perf_{idx:02d}"
         if only_harvest_ids is not None and harvest_id not in only_harvest_ids:
             continue
+        sanitized_title = _sanitize_harvest_title(raw_title)
+        is_pm_perf = bool(_PM_PERF_TAG_RE.search(sanitized_title))
+        clean_title = _PM_PERF_TAG_RE.sub("", sanitized_title).strip() or sanitized_title
+        if _is_junk_harvest_title("performance", raw_title, clean_title):
+            skipped_items.append({
+                "harvest_id": harvest_id,
+                "kind": "performance",
+                "title": (clean_title or raw_title)[:180],
+                "reason": "审核结果中的业绩标题包含异常识别标记或过短，已自动过滤避免污染档案库",
+            })
+            continue
         locs = list(pf.get("locations") or [])
-        clean_title = re.sub(r"^【项目经理业绩】", "", title).strip() or title
         blob, ext, pages, page_count, truncated, skip_reason = _extract_blob_for_item(
             locs, keyword_hint=clean_title, bucket_hint="performance"
         )
@@ -1209,19 +1390,29 @@ def _build_harvest_candidates(
         eff_dt = str(pf.get("effective_date") or "")
         signed_year = eff_dt[:4] if re.fullmatch(r"20\d{2}.*", eff_dt) else None
         proof_types = set(pf.get("proof_types") or [])
+        proof_labels_text = " ".join(
+            str(x or "") for x in [*locs, *(pf.get("proof_labels") or ())]
+        )
         facts: dict[str, Any] = {
-            "source_bid_label": orig_name[:120],
+            "source_bid_label": _clean_fact_text(orig_name, max_len=120),
             "has_invoice": "invoice" in proof_types,
             "has_award_notice": "award_notice" in proof_types,
             "has_acceptance": "acceptance" in proof_types,
         }
+        if "contract_stamp" in proof_types or any(k in proof_labels_text for k in ("签署", "签章", "盖章")):
+            facts["has_contract_stamp"] = True
         if pf.get("client"):
-            facts["client_name"] = str(pf["client"])[:160]
+            client_clean = _clean_fact_text(pf["client"], max_len=160)
+            if client_clean:
+                facts["client_name"] = client_clean
         amount_wan = _safe_float_value(pf.get("effective_amount_wan"))
         if amount_wan is not None:
             facts["contract_amount_wan"] = amount_wan
         if signed_year:
             facts["signed_year"] = signed_year
+        scope_clean = _clean_fact_text(pf.get("service_scope") or pf.get("scope_reason"), max_len=180)
+        if scope_clean:
+            facts["service_scope"] = scope_clean
         summary_parts = []
         if pf.get("client"):
             summary_parts.append(f"甲方：{pf['client']}")
@@ -1229,6 +1420,9 @@ def _build_harvest_candidates(
             summary_parts.append(f"金额：{amount_wan}万")
         if eff_dt:
             summary_parts.append(f"日期：{eff_dt}")
+        perf_tags = ["审标沉淀", "业绩合同"]
+        if is_pm_perf:
+            perf_tags.append("项目经理业绩")
         item = _register_media(
             harvest_id=harvest_id,
             kind="performance",
@@ -1248,7 +1442,7 @@ def _build_harvest_candidates(
                 "valid_through": None,
                 "summary": " · ".join(summary_parts) or "业绩证明原件",
                 "structured_facts": facts,
-                "tags": ["审标沉淀", "业绩合同"],
+                "tags": perf_tags,
             },
         )
         candidates.append(item)
@@ -1256,12 +1450,21 @@ def _build_harvest_candidates(
 
     # 3. Key Personnel Proof Bundles
     for idx, ps in enumerate(personnel_items, 1):
-        name = str(ps.get("name") or "").strip()
-        role = str(ps.get("role") or "关键人员").strip()
-        if not name:
+        raw_name = str(ps.get("name") or "").strip()
+        role = _sanitize_harvest_title(str(ps.get("role") or "关键人员")) or "关键人员"
+        if not raw_name:
             continue
         harvest_id = f"pers_{idx:02d}"
         if only_harvest_ids is not None and harvest_id not in only_harvest_ids:
+            continue
+        name = _sanitize_harvest_title(raw_name)
+        if _is_junk_harvest_title("personnel", raw_name, name):
+            skipped_items.append({
+                "harvest_id": harvest_id,
+                "kind": "personnel",
+                "title": (name or raw_name)[:180],
+                "reason": "审核结果中的人员姓名包含异常识别标记或过短，已自动过滤避免污染档案库",
+            })
             continue
         locs = _personnel_locations(ps)
         display_loc = str(ps.get("location") or "").strip() or " / ".join(locs[:3])
@@ -1279,15 +1482,18 @@ def _build_harvest_candidates(
         ss_months = list(ps.get("ss_months") or [])
         status_str = str(ps.get("status") or "warning")
         facts_p: dict[str, Any] = {
-            "person_name": name[:60],
-            "role_title": role[:80],
+            "person_name": _clean_fact_text(name, max_len=60),
+            "role_title": _clean_fact_text(role, max_len=80),
             "has_social_security": bool(ss_months),
-            "source_bid_label": orig_name[:120],
+            "source_bid_label": _clean_fact_text(orig_name, max_len=120),
         }
         if ss_months:
-            facts_p["social_security_period"] = (
-                f"{ss_months[0]}～{ss_months[-1]}" if len(ss_months) > 1 else ss_months[0]
+            facts_p["social_security_period"] = _clean_fact_text(
+                f"{ss_months[0]}～{ss_months[-1]}" if len(ss_months) > 1 else ss_months[0],
+                max_len=80,
             )
+        extra_pers = _extract_personnel_facts_from_audit(ps, name, locs)
+        facts_p.update(extra_pers)
         label = f"{name}（{role}）证书与社保资料"
         item = _register_media(
             harvest_id=harvest_id,
@@ -1758,6 +1964,43 @@ def preview_audit_harvest_batch(
         })
         # Release per-case reader/candidate references before the next case is processed.
         del ctx, cands, skipped_items
+
+    # Prefer a full multi-page financial audit report over a 1~3 page opinion excerpt within one batch.
+    audit_buckets: dict[str, list[dict[str, Any]]] = {}
+    for it in all_items:
+        if it.get("category") != "financial_audit":
+            continue
+        if it.get("already_in_library") or it.get("duplicate_in_batch") or it.get("same_logical_in_library"):
+            continue
+        lkey = _logical_dedup_key(
+            "qualification", "financial_audit", str(it.get("title") or ""), valid_through=it.get("valid_through")
+        )
+        if lkey:
+            audit_buckets.setdefault(lkey, []).append(it)
+    for bucket in audit_buckets.values():
+        if len(bucket) < 2:
+            continue
+        winner = next((it for it in bucket if not it.get("same_logical_in_batch")), None)
+        if winner is None or int(winner.get("page_count") or 0) > 3:
+            continue
+        fuller = max(bucket, key=lambda x: int(x.get("page_count") or 0))
+        if fuller is winner or int(fuller.get("page_count") or 0) < 5:
+            continue
+        if str(fuller.get("audit_status") or "") not in {"pass", "unknown"}:
+            continue
+        fuller_pages = int(fuller.get("page_count") or 0)
+        winner["same_logical_in_batch"] = True
+        winner["recommended"] = False
+        winner["same_logical_note"] = f"本批存在更完整原件（{fuller_pages} 页），默认优先推荐完整版"
+        fuller["same_logical_in_batch"] = False
+        fuller["same_logical_note"] = ""
+        fuller["recommended"] = True
+        for entry in valid_entries:
+            aid = entry["audit_id"]
+            if aid in {winner.get("audit_id"), fuller.get("audit_id")}:
+                summaries_by_index[entry["index"]]["recommended_count"] = sum(
+                    1 for x in all_items if x.get("audit_id") == aid and x.get("recommended")
+                )
 
     cases_summary = [summaries_by_index[i] for i in range(len(normalized))]
     return {

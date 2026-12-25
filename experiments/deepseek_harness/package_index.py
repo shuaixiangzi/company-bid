@@ -216,10 +216,18 @@ def _classify_performance_page(role_text: str, ocr_text: str = "") -> set[str]:
     return roles
 
 
-def _build_performance_card(group: dict, pages: list[dict], ocr_by_sha: dict[str, str]) -> dict:
+def _page_ocr_text(page: dict, ocr_by_sha: dict) -> str:
+    sha = page.get("sha256", "")
+    pdf_page = page.get("pdf_page")
+    if pdf_page is not None:
+        return ocr_by_sha.get((sha, int(pdf_page)), "")
+    return ocr_by_sha.get(sha, "")
+
+
+def _build_performance_card(group: dict, pages: list[dict], ocr_by_sha: dict) -> dict:
     descs = [_norm(p.get("description", "")) for p in pages]
     joined_desc = "\n".join(descs)
-    ocrs = [ocr_by_sha.get(p.get("sha256", ""), "") for p in pages]
+    ocrs = [_page_ocr_text(p, ocr_by_sha) for p in pages]
     joined_ocr = "\n".join(o for o in ocrs if o)
 
     facts = _structured_facts(group, pages)
@@ -346,10 +354,10 @@ def _build_performance_card(group: dict, pages: list[dict], ocr_by_sha: dict[str
     }
 
 
-def _build_personnel_card(group: dict, pages: list[dict], ocr_by_sha: dict[str, str]) -> dict:
+def _build_personnel_card(group: dict, pages: list[dict], ocr_by_sha: dict) -> dict:
     descs = [_norm(p.get("description", "")) for p in pages]
     joined_desc = "\n".join(descs)
-    ocrs = [ocr_by_sha.get(p.get("sha256", ""), "") for p in pages]
+    ocrs = [_page_ocr_text(p, ocr_by_sha) for p in pages]
     joined_all = joined_desc + "\n" + "\n".join(ocrs)
 
     facts = _structured_facts(group, pages)
@@ -373,7 +381,11 @@ def _build_personnel_card(group: dict, pages: list[dict], ocr_by_sha: dict[str, 
         *(_norm(c) for c in certs if _norm(c)),
         *(_norm(name) for name in _values(facts, "certificate_name") if isinstance(name, str) and _norm(name)),
     ]))
-    levels = [f"职称等级:{value}" for value in _values(facts, "certificate_level") if isinstance(value, str)]
+    levels = [
+        *[f"职称等级:{value}" for value in _values(facts, "certificate_level") if isinstance(value, str)],
+        *[f"职称等级:{value}" for value in _values(facts, "title_level") if isinstance(value, str)],
+        *[str(value) for value in _values(facts, "cp_level") if isinstance(value, str)],
+    ]
     joined_all += "\n" + "\n".join([*certs, *levels])
     # Extract highest title & CP level conservatively from descriptions/OCR
     highest_title = None
@@ -426,11 +438,11 @@ def _build_personnel_card(group: dict, pages: list[dict], ocr_by_sha: dict[str, 
     }
 
 
-def _build_general_card(group: dict, pages: list[dict], ocr_by_sha: dict[str, str]) -> dict:
+def _build_general_card(group: dict, pages: list[dict], ocr_by_sha: dict) -> dict:
     cat = group.get("category", "other")
     descs = [_norm(p.get("description", "")) for p in pages]
     joined_desc = "\n".join(descs)
-    joined_ocr = "\n".join(ocr_by_sha.get(p.get("sha256", ""), "") for p in pages)
+    joined_ocr = "\n".join(_page_ocr_text(p, ocr_by_sha) for p in pages)
     level = m.group(1).strip() if (m := _LEVEL_RE.search(joined_desc)) else None
     valid_until = m.group(1).strip() if (m := _VALID_UNTIL_RE.search(joined_desc + "\n" + joined_ocr)) else None
     known_gaps = []
@@ -624,8 +636,8 @@ def _ocr_summary(pages, ocr_by_sha, *, page_role_map: dict[str, list[str]] | Non
     for idx, page in enumerate(pages):
         digest = page.get("sha256")
         excerpt = page.get("certified_ocr_excerpt", {})
-        text = ocr_by_sha.get(digest, "")
-        if not text and excerpt.get("image_sha256") == digest:
+        text = _page_ocr_text(page, ocr_by_sha)
+        if not text and page.get("pdf_page") is None and excerpt.get("image_sha256") == digest:
             text = excerpt.get("text", "")
         if not text:
             continue
@@ -679,16 +691,23 @@ class PackageIndex:
                  embed_query: Callable[[str], list[float]] | None = None, *, min_cosine: float = 0.35,
                  semantic_top_k: int = 80, build_lexical: bool = True,
                  sub_vectors: dict[str, list[tuple[str, str, list[int], list[float] | bytes]]] | None = None):
-        ocr_by_sha: dict[str, list[str]] = {}
-        certified_ocr: dict[str, list[str]] = {}
+        ocr_by_sha: dict[object, list[str]] = {}
+        certified_ocr: dict[object, list[str]] = {}
         for row in ocr_rows or []:
-            if "page" not in row and row.get("text"):
-                image_sha = row["source_sha256"]
+            if not row.get("text"):
+                continue
+            image_sha = row["source_sha256"]
+            if "page" not in row or row.get("page") is None:
                 ocr_by_sha.setdefault(image_sha, []).append(str(row["text"]))
                 if row.get("image_sha256") == image_sha:
                     certified_ocr.setdefault(image_sha, []).append(str(row["text"]))
-        ocr_joined = {sha: "\n".join(chunks) for sha, chunks in ocr_by_sha.items()}
-        certified = {sha: "\n".join(chunks) for sha, chunks in certified_ocr.items()}
+            elif isinstance(row.get("page"), int) and row["page"] >= 1:
+                page_key = (image_sha, int(row["page"]))
+                ocr_by_sha.setdefault(page_key, []).append(str(row["text"]))
+                if row.get("provider") == "archive_page_native" or row.get("image_sha256"):
+                    certified_ocr.setdefault(page_key, []).append(str(row["text"]))
+        ocr_joined = {key: "\n".join(chunks) for key, chunks in ocr_by_sha.items()}
+        certified = {key: "\n".join(chunks) for key, chunks in certified_ocr.items()}
         overlays = verified_cards or {}
 
         self.min_cosine = min_cosine

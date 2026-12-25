@@ -125,6 +125,7 @@ LEFT JOIN LATERAL (
 ) j ON true
 """
 _EXACT_CATEGORY_CAPTIONS = {"business_license": "营业执照"}
+_MAX_LAZY_PDF_PAGES = 60
 _COMPANY_TIMEZONE = timezone(timedelta(hours=8))
 _STATUS_LABELS_ZH = {"active": "已启用", "inactive": "已停用", "pending_review": "待核对"}
 _EMP_LABELS_ZH = {"active": "在职", "retired_rehire": "退休返聘", "resigned": "已离职", "unknown": "未维护"}
@@ -2223,6 +2224,8 @@ class Library:
         """).fetchall()
         sub_items_by_entity: dict[str, list[dict]] = {}
         roles_by_entity: dict[str, list[dict]] = {}
+        lazy_pdf_pages_by_material: dict[str, list[dict[str, str | int]]] = {}
+        lazy_pdf_ocr_rows: list[dict] = []
         if semi_finished:
             try:
                 sub_rows = connection.execute(
@@ -2260,11 +2263,82 @@ class Library:
                     })
             except Exception:
                 roles_by_entity = {}
+            today_date = datetime.now(_COMPANY_TIMEZONE).date()
+            lazy_pdf_mats = [
+                m for m in materials
+                if m["format"] == "pdf"
+                and m["category"] != "technical_reference"
+                and not (m.get("selection") or {})
+                and (not m["valid_from"] or m["valid_from"] <= today_date)
+                and (not m["valid_through"] or today_date <= m["valid_through"])
+            ]
+            if lazy_pdf_mats:
+                pdf_mids = [m["material_id"] for m in lazy_pdf_mats]
+                doc_page_counts: dict[str, int] = {}
+                page_meta_by_mid: dict[str, dict[int, dict]] = {}
+                try:
+                    for dr in connection.execute(
+                        "SELECT material_id, page_count FROM archive_documents WHERE material_id = ANY(%s)",
+                        (pdf_mids,),
+                    ).fetchall():
+                        doc_page_counts[dr["material_id"]] = max(
+                            doc_page_counts.get(dr["material_id"], 0),
+                            int(dr.get("page_count") or 0),
+                        )
+                    for pr in connection.execute(
+                        """SELECT material_id, page_no, page_role, native_text
+                             FROM archive_pages
+                            WHERE material_id = ANY(%s) AND page_no >= 1 AND page_no <= %s
+                            ORDER BY material_id, page_no""",
+                        (pdf_mids, _MAX_LAZY_PDF_PAGES),
+                    ).fetchall():
+                        page_meta_by_mid.setdefault(pr["material_id"], {})[int(pr["page_no"])] = pr
+                except Exception:
+                    doc_page_counts = {}
+                    page_meta_by_mid = {}
+                seen_ocr_keys: set[tuple[str, int]] = set()
+                for m in lazy_pdf_mats:
+                    mid = m["material_id"]
+                    meta_map = page_meta_by_mid.get(mid, {})
+                    page_count = max(doc_page_counts.get(mid, 0), max(meta_map, default=0))
+                    if page_count <= 0:
+                        try:
+                            import pypdfium2 as _pdfium
+
+                            pdf_path = self.store.resolve(m["path"])
+                            if pdf_path.is_file():
+                                with _pdfium.PdfDocument(str(pdf_path)) as _doc:
+                                    page_count = len(_doc)
+                        except Exception:
+                            page_count = 0
+                    capped = min(page_count, _MAX_LAZY_PDF_PAGES)
+                    if capped <= 0:
+                        continue
+                    entries: list[dict[str, str | int]] = []
+                    for pno in range(1, capped + 1):
+                        prow = meta_map.get(pno)
+                        role = str((prow or {}).get("page_role") or "").strip()
+                        entry: dict[str, str | int] = {"page": pno}
+                        if role:
+                            entry["page_role"] = role[:80]
+                        entries.append(entry)
+                        ntext = str((prow or {}).get("native_text") or "").strip()
+                        if ntext and (m["sha256"], pno) not in seen_ocr_keys:
+                            seen_ocr_keys.add((m["sha256"], pno))
+                            lazy_pdf_ocr_rows.append({
+                                "source_sha256": m["sha256"],
+                                "page": pno,
+                                "locator": f"pdf/page[{pno}]",
+                                "provider": "archive_page_native",
+                                "text": ntext[:4000],
+                            })
+                    lazy_pdf_pages_by_material[mid] = entries
         manifest = self._manifest(project, profile, reference, tender, tender_attachments, supplements, materials,
                                   readable_supplement_formats=TENDER_FORMATS if semi_finished else MAIN_TENDER_FORMATS,
                                   archive_facts=semi_finished,
                                   sub_items_by_entity=sub_items_by_entity or None,
-                                  roles_by_entity=roles_by_entity or None)
+                                  roles_by_entity=roles_by_entity or None,
+                                  lazy_pdf_pages_by_material=lazy_pdf_pages_by_material or None)
         archive_cards = {}
         vector_binding = None
         if with_archive_cards or semi_finished:
@@ -2272,13 +2346,16 @@ class Library:
 
             perf_shas = [r["sha256"] for r in materials if r["category"] == "performance_contract" and r["format"] == "png"]
             ocr_by_sha = cached_page_ocr_texts(connection, perf_shas) if (semi_finished and perf_shas) else None
-            # Groups containing selected PDF/DOCX files get rendered page PNGs merged into their unified
-            # group during freeze_inputs, so exclude them from pre-render PNG-only frozen vectors to keep
-            # strict SHA-256 binding integrity (they are indexed live via archive_retrieval/PackageIndex).
+            # Groups containing selected PDF/DOCX files or lazy-expanded PDF archives get PDF pages
+            # merged into their unified group during freeze_inputs, so exclude them from pre-render
+            # PNG-only frozen vectors to keep strict SHA-256 binding integrity (indexed live via PackageIndex).
             selected_doc_pairs = {
                 (r["category"], r["group_key"])
                 for r in materials
-                if r.get("group_key") and r["format"] in {"pdf", "docx"} and (r.get("selection") or {})
+                if r.get("group_key") and (
+                    (r["format"] in {"pdf", "docx"} and (r.get("selection") or {}))
+                    or (semi_finished and r["format"] == "pdf" and r["category"] != "technical_reference")
+                )
             }
             selected_doc_gids = {f"library-group-{cat}-{gkey}" for cat, gkey in selected_doc_pairs}
             mat_pair_by_eid = {
@@ -2304,6 +2381,7 @@ class Library:
             {"manifest": manifest, **({ORIGINS_KEY: origins} if origins else {}),
              **({"platform_archive_cards": archive_cards} if archive_cards else {}),
              **({"platform_archive_embeddings": vector_binding} if vector_binding else {}),
+             **({"platform_archive_pdf_ocr": lazy_pdf_ocr_rows} if lazy_pdf_ocr_rows else {}),
              "platform_library_snapshot": {
                  "snapshot_mode": "full",
                  "profile_revision": head["revision"],
@@ -2320,7 +2398,7 @@ class Library:
 
     def _manifest(self, project, profile, reference, tender, tender_attachments, supplements, materials, *,
                   readable_supplement_formats, archive_facts=False, sub_items_by_entity=None,
-                  roles_by_entity=None):
+                  roles_by_entity=None, lazy_pdf_pages_by_material=None):
         profile_id = "company-profile-" + str(profile["revision"])
         tender_id = "tender-" + tender["input_id"]
         # Freeze the stored identities under the company lock. N0 hashes every
@@ -2394,6 +2472,20 @@ class Library:
                                    "source_sha256": material["sha256"], "title": proof_title,
                                    "format": "pdf_pages" if material["format"] == "pdf" else "docx_images",
                                    "selection_reason": reason, **selection})
+            elif archive_facts and material["format"] == "pdf" and not selection:
+                lazy_pages = (lazy_pdf_pages_by_material or {}).get(material["material_id"])
+                if lazy_pages is None and path.is_file():
+                    try:
+                        import pypdfium2 as _pdfium
+
+                        with _pdfium.PdfDocument(str(path)) as _doc:
+                            cnt = min(len(_doc), _MAX_LAZY_PDF_PAGES)
+                        lazy_pages = [{"page": pno} for pno in range(1, cnt + 1)]
+                    except Exception:
+                        lazy_pages = []
+                if lazy_pages:
+                    source["library_lazy_pdf_pages"] = lazy_pages
+                    source.setdefault("library_group_id", lgid)
             if material["format"] in {"png", "jpeg"} and not (selection.get("crop_box_normalized")
                                                              or selection.get("rotate_clockwise")):
                 standalone_image_entries.append((material, identity, source_id, path, proof_title, facts_summary))
@@ -2410,7 +2502,7 @@ class Library:
             else:
                 single_images.append(entry)
         grouped_origins = (
-            {"bulk_archive_ingest", "archive_assistant_intake", "contract_drive_sync"}
+            {"bulk_archive_ingest", "archive_assistant_intake", "contract_drive_sync", "standalone_audit_harvest"}
             if archive_facts else {"bulk_archive_ingest"}
         )
         selected_doc_pairs = {
@@ -2419,7 +2511,10 @@ class Library:
             if m.get("group_key") and m["category"] != "technical_reference"
             and ((not m["valid_from"] or m["valid_from"] <= current_date)
                  and (not m["valid_through"] or current_date <= m["valid_through"]))
-            and m["format"] in {"pdf", "docx"} and (m["selection"] or {})
+            and (
+                (m["format"] in {"pdf", "docx"} and (m["selection"] or {}))
+                or (archive_facts and m["format"] == "pdf")
+            )
         }
         source_by_id = {s["source_id"]: s for s in sources}
         for (cat, gkey), entries in sorted(grouped_images.items()):
