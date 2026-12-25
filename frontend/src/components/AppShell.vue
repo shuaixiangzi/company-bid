@@ -5,6 +5,7 @@ import { useAuth } from '@/stores/auth';
 import { useToast } from '@/stores/toast';
 import { useStandaloneAuditTasks } from '@/stores/standaloneAuditTasks';
 import { useDeliveryToolTasks } from '@/stores/deliveryToolTasks';
+import { useAppVersion } from '@/composables/useAppVersion';
 import Icon from './Icon.vue';
 import NotificationBell from './NotificationBell.vue';
 
@@ -21,6 +22,7 @@ const {
 
 const adminMenuOpen = ref(false);
 const adminMenuRef = ref<HTMLElement | null>(null);
+const { versionDisplay, versionFull, versionTooltip } = useAppVersion();
 
 const projectLinkLabel = computed(() => (isSuperadmin.value ? 'AI 写标' : 'AI 写标'));
 const isAdminActive = computed(() => isActive('/admin') || isActive('/debug'));
@@ -94,11 +96,12 @@ onBeforeUnmount(() => {
     <header class="topbar">
       <div class="topbar-inner">
         <!-- Brand Lockup -->
-        <RouterLink to="/audit" class="topbar-brand" title="标书智能工作台 · 返回成品标书审核中心">
+        <RouterLink to="/audit" class="topbar-brand" :title="`标书智能工作台 · ${versionTooltip}`">
           <div class="topbar-emblem" aria-hidden="true">
             <Icon name="shield" :size="14" />
           </div>
           <span class="topbar-brand-title">标书工作台</span>
+          <span v-if="versionDisplay" class="topbar-version mono">{{ versionDisplay }}</span>
         </RouterLink>
 
         <!-- Primary Horizontal Navigation -->
@@ -245,6 +248,10 @@ onBeforeUnmount(() => {
                 <div class="td-sub">任务执行状态与节点诊断</div>
               </div>
             </RouterLink>
+            <div v-if="versionFull" class="topbar-dropdown-version" :title="versionTooltip">
+              <span>当前版本</span>
+              <span class="mono">{{ versionFull }}</span>
+            </div>
           </div>
         </div>
 
@@ -291,6 +298,48 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.topbar-version {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border-hairline);
+  background: rgba(120, 96, 78, 0.07);
+  color: var(--ink-muted);
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: color 0.16s ease, border-color 0.16s ease, background 0.16s ease;
+}
+
+.topbar-brand:hover .topbar-version {
+  color: var(--brand-ink);
+  border-color: var(--brand-border);
+  background: var(--brand-soft);
+}
+
+.topbar-dropdown-version {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 6px;
+  padding: 8px 10px 4px;
+  border-top: 1px solid var(--border-hairline);
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+@media (max-width: 1240px) {
+  .topbar-version {
+    display: none;
+  }
+}
+
 .topbar-run-badge {
   display: inline-flex;
   align-items: center;

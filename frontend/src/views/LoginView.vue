@@ -3,6 +3,7 @@ import { onBeforeUnmount, onMounted, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { ApiError } from '@/api/client';
 import { useAuth } from '@/stores/auth';
+import { useAppVersion } from '@/composables/useAppVersion';
 import Icon from '@/components/Icon.vue';
 import LoginKineticBackdrop from '@/components/login/LoginKineticBackdrop.vue';
 import LoginEngineShowcase from '@/components/login/LoginEngineShowcase.vue';
@@ -34,6 +35,7 @@ const pillars: PillarItem[] = [
 const route = useRoute();
 const router = useRouter();
 const { login } = useAuth();
+const { versionDisplay, versionTooltip } = useAppVersion();
 
 const username = ref('');
 const password = ref('');
@@ -241,7 +243,7 @@ onBeforeUnmount(() => {
                 <Icon name="shield" :size="12" />
                 <span>投标业务专用入口</span>
               </span>
-              <span class="eyebrow-code mono">INTRANET AUTH</span>
+              <span class="eyebrow-code mono" :title="versionTooltip">{{ versionDisplay }}</span>
             </div>
 
             <div class="portal-head">
@@ -733,9 +735,9 @@ onBeforeUnmount(() => {
 }
 
 .eyebrow-code {
-  font-size: 10px;
-  letter-spacing: 0.14em;
-  color: #8b7968;
+  font-size: 11px;
+  letter-spacing: 0.05em;
+  color: #b5a18d;
 }
 
 .portal-head {

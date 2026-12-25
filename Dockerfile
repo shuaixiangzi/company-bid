@@ -37,6 +37,8 @@ FROM python:3.12-slim-bookworm AS runtime
 ARG APT_MIRROR=
 ARG PIP_INDEX_URL=https://pypi.org/simple/
 ARG UV_DEFAULT_INDEX=https://pypi.org/simple/
+ARG SOURCE_REVISION=
+ARG BUILD_TIME=
 
 ENV DEBIAN_FRONTEND=noninteractive \
     TZ=Asia/Shanghai \
@@ -85,7 +87,8 @@ RUN UV_DEFAULT_INDEX="${UV_DEFAULT_INDEX}" \
 # Copy built Vue SPA and entrypoint script (normalize Windows CRLF -> LF)
 COPY --from=frontend-builder /frontend/dist /app/frontend/dist
 COPY deploy/linux/entrypoint.sh /app/entrypoint.sh
-RUN sed -i 's/\r$//' /app/entrypoint.sh && chmod +x /app/entrypoint.sh
+RUN sed -i 's/\r$//' /app/entrypoint.sh && chmod +x /app/entrypoint.sh \
+    && python -c "import json, pathlib; from company_bid.version import APP_VERSION; pathlib.Path('/app/build-meta.json').write_text(json.dumps({'version': APP_VERSION, 'revision': '''${SOURCE_REVISION}'''.strip()[:7], 'built_at': '''${BUILD_TIME}'''.strip()}, ensure_ascii=False) + '\n', encoding='utf-8')"
 
 # Build-time verification of Node 24.9+, DSH SDK 0.2.2-rc.5, Python imports, and frontend dist
 RUN node --version \

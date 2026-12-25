@@ -25,6 +25,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from ..observability import redact_payload
 from ..runtime import CheckpointInvalidError, ConfigurationChangedError, RuntimeContractError
 from ..models import Sha256
+from ..version import get_version_info
 from .auth import SESSION_COOKIE, SESSION_DURATION, LoginGate, PasswordVerifier, SessionSigner, canonical_username
 from .db import Conflict, Database, NotFound, ProjectDeleteConflict
 from .observe import PlatformObserver, span_identity
@@ -562,7 +563,7 @@ def create_app(
 
     @app.get("/healthz", include_in_schema=False)
     def healthz():
-        return {"status": "ok"}
+        return {"status": "ok", **get_version_info()}
 
     @app.get("/auth/me")
     def me(actor: dict = Depends(current_user)):

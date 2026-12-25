@@ -1,3 +1,7 @@
-"""Company bid M1 document prototype; production scheduling is a later milestone."""
+"""Company bid document pipeline and recoverable platform."""
 
-__version__ = "0.1.0"
+from .version import APP_VERSION, get_version_info
+
+__version__ = APP_VERSION
+
+__all__ = ["APP_VERSION", "__version__", "get_version_info"]
