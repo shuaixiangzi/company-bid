@@ -34,6 +34,7 @@ from PIL import Image
 from company_bid.models import DocumentStyle
 from company_bid.rendering import (
     _base_document, _field, _font, _format_table, _geometry, _indent, _index_bookmark, _page_furniture, _plain,
+    _typeface,
 )
 
 if __package__:
@@ -446,6 +447,12 @@ def _editable_mask(text):
     for match in _SLASH_CHOICE_RE.finditer(text):
         for idx in range(match.start(), match.end()):
             mask[idx] = True
+    # Continuous Chinese dash/rule blank lines (e.g. "——————", "──────") are pure typographic slots.
+    for match in re.finditer(r"[—─━═－]{2,}", text):
+        if match.start() > 0 and text[match.start() - 1] in _DIGITS and match.end() < len(text) and text[match.end()] in _DIGITS:
+            continue
+        for idx in range(match.start(), match.end()):
+            mask[idx] = True
     # Enumerated placeholder example lists (e.g. "1、***项目，合同额***万元；2、***项目…")
     # where >=2 consecutive numbered items each carry placeholder markers and no real multi-digit figures.
     items = list(_EXAMPLE_LIST_ITEM_RE.finditer(text))
@@ -683,7 +690,13 @@ def _validate_template_edit(before, after):
     return True
 
 
-def _resolve_and_validate_text_edits(original_text, ops):
+def _template_edit_hash(before: str, after: str) -> str:
+    b = before.replace("\r\n", "\n")
+    a = after.replace("\r\n", "\n")
+    return hashlib.sha256((b + "\x00" + a).encode("utf-8")).hexdigest()
+
+
+def _resolve_and_validate_text_edits(original_text, ops, *, deferred=None, approved_edits=None):
     spans = []
     for before, after, label in ops:
         hits = original_text.count(before)
@@ -696,20 +709,37 @@ def _resolve_and_validate_text_edits(original_text, ops):
         if any(start < e0 and s0 < end for s0, e0, *_ in spans):
             raise ValueError(f"{label}与同一处的其他编辑范围重叠")
         spans.append((start, end, before, after, label))
+    final = original_text
+    for start, end, _before, after, _label in sorted(spans, key=lambda item: item[0], reverse=True):
+        final = final[:start] + after + final[end:]
+    failure: tuple[str, ValueError] | None = None
     for start, end, _before, after, label in spans:
         candidate = original_text[:start] + after + original_text[end:]
         try:
             _validate_template_edit(original_text, candidate)
         except ValueError as exc:
-            raise ValueError(f"{label}：{exc}") from exc
-    final = original_text
-    for start, end, _before, after, _label in sorted(spans, key=lambda item: item[0], reverse=True):
-        final = final[:start] + after + final[end:]
-    if spans:
+            failure = (label, exc)
+            break
+    if failure is None and spans:
         try:
             _validate_template_edit(original_text, final)
         except ValueError as exc:
-            raise ValueError(f"{spans[0][4]}：{exc}") from exc
+            failure = (spans[0][4], exc)
+    if failure is not None:
+        bad_label, exc = failure
+        pair_hash = _template_edit_hash(original_text, final)
+        if approved_edits and pair_hash in approved_edits:
+            return spans, final
+        if deferred is not None:
+            deferred.append({
+                "label": bad_label,
+                "before": original_text,
+                "after": final,
+                "pair_hash": pair_hash,
+                "fast_error": str(exc),
+            })
+            return spans, final
+        raise ValueError(f"{bad_label}：{exc}") from exc
     return spans, final
 
 
@@ -724,11 +754,11 @@ def _minimal_replacement_ops(spans):
     return sorted(ops, key=lambda item: (item[0], item[1]), reverse=True)
 
 
-def _apply_plain_text_edits(original_text, ops):
+def _apply_plain_text_edits(original_text, ops, *, deferred=None, approved_edits=None):
     norm = original_text.replace("\r\n", "\n")
     if not ops:
         return norm
-    _spans, final = _resolve_and_validate_text_edits(norm, ops)
+    _spans, final = _resolve_and_validate_text_edits(norm, ops, deferred=deferred, approved_edits=approved_edits)
     return final
 
 
@@ -929,11 +959,11 @@ def _replace_paragraph_range(p_elem, start, end, after_text):
                 p_elem.append(elem)
 
 
-def _apply_surgical_paragraph_edits(p_elem, original_text, ops):
+def _apply_surgical_paragraph_edits(p_elem, original_text, ops, *, deferred=None, approved_edits=None):
     norm = original_text.replace("\r\n", "\n")
     if not ops:
         return
-    spans, _final = _resolve_and_validate_text_edits(norm, ops)
+    spans, _final = _resolve_and_validate_text_edits(norm, ops, deferred=deferred, approved_edits=approved_edits)
     for start, end, after in _minimal_replacement_ops(spans):
         _replace_paragraph_range(p_elem, start, end, after)
 
@@ -974,7 +1004,7 @@ def _replace_cell_cross_paragraph_range(paras, ps, ls, pe, le, after_text):
         _replace_paragraph_range(p1, 0, 0, lines[-1])
 
 
-def _apply_docx_cell_edits(cell_tc, ops):
+def _apply_docx_cell_edits(cell_tc, ops, *, deferred=None, approved_edits=None):
     paras = cell_tc.findall(qn("w:p"))
     if not paras:
         p = OxmlElement("w:p")
@@ -996,7 +1026,9 @@ def _apply_docx_cell_edits(cell_tc, ops):
         (before, after, f"source_table.cell_edits 第{row}行第{column}列")
         for row, column, before, after in ops
     ]
-    spans, _final = _resolve_and_validate_text_edits(full_text, label_ops)
+    spans, _final = _resolve_and_validate_text_edits(
+        full_text, label_ops, deferred=deferred, approved_edits=approved_edits
+    )
 
     def locate(pos):
         for pi, (_idx, p_start, p_end) in enumerate(offsets):
@@ -1266,7 +1298,7 @@ def _is_orphan_duplicate_heading(role, chapters, ch_index, blocks, block_index):
     return bool(stem) and stem == _heading_stem(next_first.get("text"))
 
 
-def _table(d,block,style,*,force_landscape=None):
+def _table(d,block,style,*,force_landscape=None,approved_edits=None):
     source_table = block["type"] == "source_table"
     options = block
     if source_table:
@@ -1293,7 +1325,7 @@ def _table(d,block,style,*,force_landscape=None):
                 (before, after, f"source_table.cell_edits 第{i}行第{j}列")
             )
         for (i, j), ops in pdf_edits_by_cell.items():
-            rows[i][j] = _apply_plain_text_edits(template_rows[i][j] or "", ops)
+            rows[i][j] = _apply_plain_text_edits(template_rows[i][j] or "", ops, approved_edits=approved_edits)
         extra_rows = _append_rows(block)
         options = {**native, **block}
         if extra_rows:
@@ -1975,7 +2007,156 @@ def _strip_outline_levels(element):
             parent.remove(node)
 
 
-def _copy_form_styles(document, source, body):
+_STANDARD_DOCX_FONTS = frozenset({
+    "宋体", "simsun", "新宋体", "nsimsun", "黑体", "simhei", "楷体", "kaiti",
+    "仿宋", "fangsong", "微软雅黑", "microsoft yahei", "等线", "dengxian",
+    "times new roman", "arial", "calibri", "cambria", "symbol", "wingdings",
+    "wingdings 2", "segoe ui symbol",
+})
+
+
+def _sanitize_missing_fonts(element, fallback_font: str) -> None:
+    """Replace obscure/proprietary fonts (e.g. 方正仿宋简体) with fallback_font to avoid WPS missing-font alerts."""
+    if not fallback_font:
+        return
+    for rfonts in element.iter(qn("w:rFonts")):
+        changed = False
+        for attr in ("ascii", "hAnsi", "eastAsia", "cs"):
+            key = qn(f"w:{attr}")
+            val = rfonts.get(key)
+            if val and val.strip().lower() not in _STANDARD_DOCX_FONTS:
+                rfonts.set(key, fallback_font)
+                changed = True
+        if changed:
+            for theme in ("asciiTheme", "hAnsiTheme", "eastAsiaTheme", "cstheme"):
+                rfonts.attrib.pop(qn(f"w:{theme}"), None)
+
+
+def _resolve_style_prop(style_map, style_id, prop_fn):
+    seen = set()
+    cur = style_id
+    while cur and cur not in seen and cur in style_map:
+        seen.add(cur)
+        el = style_map[cur]
+        val = prop_fn(el)
+        if val is not None:
+            return val
+        based = el.find(qn("w:basedOn"))
+        cur = based.get(qn("w:val")) if based is not None else None
+    return None
+
+
+def _is_centered_letter_title(p_elem, original_style_map) -> bool:
+    """Detect standalone centered large/bold letter headings inside cloned source_section so their title size is kept."""
+    txbx_tag = qn("w:txbxContent")
+    texts = []
+    explicit_sizes = []
+    explicit_bolds = []
+    for run in p_elem.findall(f".//{qn('w:r')}"):
+        if next(run.iterancestors(txbx_tag), None) is not None:
+            continue
+        r_text = "".join(t.text or "" for t in run.findall(qn("w:t")))
+        if not r_text.strip():
+            continue
+        texts.append(r_text)
+        rpr = run.find(qn("w:rPr"))
+        if rpr is not None:
+            sz = rpr.find(qn("w:sz"))
+            if sz is not None and (sz.get(qn("w:val")) or "").isdigit():
+                explicit_sizes.append(int(sz.get(qn("w:val"))))
+            b_el = rpr.find(qn("w:b"))
+            if b_el is not None:
+                explicit_bolds.append((b_el.get(qn("w:val")) or "1").lower() not in {"0", "false", "off"})
+    plain = "".join(texts).strip()
+    if not plain or len(plain) > 36 or "\n" in plain or plain.endswith(("。", "；", ";", "：", ":")):
+        return False
+    ppr = p_elem.find(qn("w:pPr"))
+    jc = None
+    pstyle = None
+    if ppr is not None:
+        jc_el = ppr.find(qn("w:jc"))
+        if jc_el is not None:
+            jc = jc_el.get(qn("w:val"))
+        ps_el = ppr.find(qn("w:pStyle"))
+        if ps_el is not None:
+            pstyle = ps_el.get(qn("w:val"))
+    if jc is None and pstyle:
+        jc = _resolve_style_prop(
+            original_style_map, pstyle,
+            lambda el: (el.find(f"./{qn('w:pPr')}/{qn('w:jc')}").get(qn("w:val"))
+                        if el.find(f"./{qn('w:pPr')}/{qn('w:jc')}") is not None else None),
+        )
+    if jc != "center":
+        return False
+    if explicit_sizes and max(explicit_sizes) >= 28:
+        return True
+    style_sz = _resolve_style_prop(
+        original_style_map, pstyle,
+        lambda el: (int(el.find(f"./{qn('w:rPr')}/{qn('w:sz')}").get(qn("w:val")))
+                    if (el.find(f"./{qn('w:rPr')}/{qn('w:sz')}") is not None
+                        and (el.find(f"./{qn('w:rPr')}/{qn('w:sz')}").get(qn("w:val")) or "").isdigit())
+                    else None),
+    ) if pstyle else None
+    if style_sz is not None and style_sz >= 28:
+        return True
+    is_bold = (bool(explicit_bolds) and all(explicit_bolds)) or (
+        not explicit_bolds and bool(pstyle and _resolve_style_prop(
+            original_style_map, pstyle,
+            lambda el: ((el.find(f"./{qn('w:rPr')}/{qn('w:b')}").get(qn("w:val")) or "1").lower() not in {"0", "false", "off"}
+                        if el.find(f"./{qn('w:rPr')}/{qn('w:b')}") is not None else None),
+        ))
+    )
+    return bool(is_bold and len(plain) <= 28)
+
+
+def _normalize_cloned_section_typography(wrapper, original, style) -> None:
+    """Unify cloned source_section body typography (font, body pt, 1.5x line spacing) to company default
+    while preserving paragraph indents, alignment, underline, highlights, centered title sizes, and textbox layout."""
+    if style is None:
+        return
+    font_family = style.font_family
+    body_pt = style.body_pt
+    line_val = str(round(style.body_line_spacing * 240))
+    orig_styles = {
+        el.get(qn("w:styleId")): el
+        for el in original.styles.element.findall(qn("w:style"))
+        if el.get(qn("w:styleId"))
+    }
+    txbx_tag = qn("w:txbxContent")
+    for p_elem in list(wrapper):
+        if p_elem.tag != qn("w:p"):
+            continue
+        is_title = _is_centered_letter_title(p_elem, orig_styles)
+        plain = "".join(
+            t.text or "" for t in p_elem.findall(f".//{qn('w:r')}/{qn('w:t')}")
+            if next(t.iterancestors(txbx_tag), None) is None
+        ).strip()
+        ppr = p_elem.get_or_add_pPr()
+        if plain and not is_title:
+            spacing = ppr.get_or_add_spacing()
+            cur_rule = (spacing.get(qn("w:lineRule")) or "").lower()
+            cur_line = spacing.get(qn("w:line")) or ""
+            is_tiny_exact_spacer = cur_rule == "exact" and cur_line.isdigit() and int(cur_line) < 100
+            if not is_tiny_exact_spacer:
+                spacing.set(qn("w:line"), line_val)
+                spacing.set(qn("w:lineRule"), "auto")
+        # Normalize paragraph default rPr and direct/hyperlink runs outside textboxes
+        p_rpr = ppr.find(qn("w:rPr"))
+        if p_rpr is None:
+            p_rpr = OxmlElement("w:rPr")
+            ppr.append(p_rpr)
+        _typeface(p_rpr, font_family, None if is_title else body_pt)
+        for run in p_elem.findall(f".//{qn('w:r')}"):
+            if next(run.iterancestors(txbx_tag), None) is not None:
+                continue
+            rpr = run.get_or_add_rPr()
+            keep_sz = is_title or rpr.find(qn("w:vertAlign")) is not None
+            _typeface(rpr, font_family, None if keep_sz else body_pt)
+        for txbx in p_elem.iter(txbx_tag):
+            _sanitize_missing_fonts(txbx, font_family)
+
+
+def _copy_form_styles(document, source, body, *, fallback_font=None):
     """Isolate inherited source formatting from the main document's styles."""
     original = source.styles.element
     target = document.styles.element
@@ -2013,6 +2194,8 @@ def _copy_form_styles(document, source, body):
         if copy.get(qn("w:type")) == "paragraph" and copy.find(qn("w:basedOn")) is None:
             _form_root_defaults(copy, original)
         _strip_outline_levels(copy)
+        if fallback_font:
+            _sanitize_missing_fonts(copy, fallback_font)
         target.append(copy)
         return alias
 
@@ -2225,7 +2408,7 @@ def _clear_cloned_tr_for_fill(tr_elem):
                 first_p.remove(child)
 
 
-def _prepared_docx_table(block, original, native, *, document=None):
+def _prepared_docx_table(block, original, native, *, document=None, deferred=None, approved_edits=None):
     _check_block(block)
     source_table = original.element.body[native["body_index"]]
     if source_table.tag != qn("w:tbl") or _has_unsupported_rel(source_table, original):
@@ -2278,7 +2461,7 @@ def _prepared_docx_table(block, original, native, *, document=None):
     for cell, ops in edits_by_tc.values():
         if any(_field_instructions(cell._tc)) or cell._tc.xpath(".//w:tbl | .//w:drawing | .//w:object | .//w:pict"):
             raise ValueError("DOCX 原表目标单元格含域或图表，无法通过 cell_edits 改写")
-        _apply_docx_cell_edits(cell._tc, ops)
+        _apply_docx_cell_edits(cell._tc, ops, deferred=deferred, approved_edits=approved_edits)
     copy_trs = copy.findall(qn("w:tr"))
     for tr_elem in copy_trs[:_docx_repeat_header_rows(block, copy_trs, len(extra_rows))]:
         _ensure_docx_tbl_header(tr_elem)
@@ -2373,7 +2556,7 @@ def _rewrite_cloned_paragraph(p_elem, original, new_text):
                     _apply_template_rpr(hrun, tpl_rpr, in_hyperlink=True)
 
 
-def _prepared_docx_section(block, original, section_info, *, document=None):
+def _prepared_docx_section(block, original, section_info, *, document=None, deferred=None, approved_edits=None):
     _check_block(block)
     entries = section_info["blocks"]
     if not entries:
@@ -2444,7 +2627,9 @@ def _prepared_docx_section(block, original, section_info, *, document=None):
             p_el = cloned_by_block[blk_no]
             if any(_field_instructions(p_el)) or p_el.xpath(".//w:tbl | .//w:drawing | .//w:object | .//w:pict"):
                 raise ValueError(f"source_section 第 {blk_no} 块含域或图表，无法通过 edits 改写")
-            _apply_surgical_paragraph_edits(p_el, original_texts[blk_no], ops)
+            _apply_surgical_paragraph_edits(
+                p_el, original_texts[blk_no], ops, deferred=deferred, approved_edits=approved_edits
+            )
             break_only_blocks.discard(blk_no)
 
     # Drop leading/trailing pure page-break spacer paragraphs so cloning never creates stray blank pages.
@@ -2460,9 +2645,11 @@ def _prepared_docx_section(block, original, section_info, *, document=None):
     return wrapper
 
 
-def _copy_docx_section(document, block, original, section_info, *, page_break_before=False):
-    wrapper = _prepared_docx_section(block, original, section_info, document=document)
-    _copy_form_styles(document, original, wrapper)
+def _copy_docx_section(document, block, original, section_info, *, page_break_before=False, style=None, approved_edits=None):
+    wrapper = _prepared_docx_section(block, original, section_info, document=document, approved_edits=approved_edits)
+    fallback_font = style.font_family if style is not None else None
+    _copy_form_styles(document, original, wrapper, fallback_font=fallback_font)
+    _normalize_cloned_section_typography(wrapper, original, style)
     end = document.element.body.sectPr
     inserted = []
     for element in list(wrapper):
@@ -2568,9 +2755,12 @@ def _scale_docx_table_to_section(tbl_elem, section):
             cursor += span
 
 
-def _copy_docx_table(document, block, original, native):
-    copy = _prepared_docx_table(block, original, native, document=document)
-    _copy_form_styles(document, original, copy)
+def _copy_docx_table(document, block, original, native, *, style=None, approved_edits=None):
+    copy = _prepared_docx_table(block, original, native, document=document, approved_edits=approved_edits)
+    fallback_font = style.font_family if style is not None else None
+    _copy_form_styles(document, original, copy, fallback_font=fallback_font)
+    if fallback_font:
+        _sanitize_missing_fonts(copy, fallback_font)
     _keep_form_table_line_height(document, original)
     _scale_docx_table_to_section(copy, document.sections[-1])
     end = document.element.body.sectPr
@@ -2608,21 +2798,21 @@ def _keep_form_table_line_height(document, source):
             successor.addprevious(deepcopy(original))
 
 
-def _block(d,b,style,*,toc_heading=False,evidence_page_break=None,original_form=None,native_form=None,section_info=None,force_landscape=None):
+def _block(d,b,style,*,toc_heading=False,evidence_page_break=None,original_form=None,native_form=None,section_info=None,force_landscape=None,approved_edits=None):
     kind=b["type"]
     if kind == "source_table" and "block" in b:
         _check_block(b)
         original = original_form if original_form is not None else _issued_form_document(b["source_id"])
         native = native_form if native_form is not None else _docx_table_block(b["source_id"], b["block"])
-        return _copy_docx_table(d, b, original, native)
+        return _copy_docx_table(d, b, original, native, style=style, approved_edits=approved_edits)
     if kind == "source_section":
         _check_block(b)
         original = original_form if original_form is not None else _issued_form_document(b["source_id"])
         sec_info = section_info if section_info is not None else _docx_section_blocks(b["source_id"], b["start_block"], b["end_block"])
         pb = bool(b.get("page_break_before")) if evidence_page_break is None else bool(evidence_page_break)
-        return _copy_docx_section(d, b, original, sec_info, page_break_before=pb)
+        return _copy_docx_section(d, b, original, sec_info, page_break_before=pb, style=style, approved_edits=approved_edits)
     if kind in TABLE_BLOCKS:
-        return _table(d,b,style,force_landscape=force_landscape)
+        return _table(d,b,style,force_landscape=force_landscape,approved_edits=approved_edits)
     if kind=="evidence":
         return _picture(d,b["evidence_id"],b.get("caption",""),page_break_before=bool(evidence_page_break),
                         max_height_cm=20.5 if evidence_page_break else 18.5)
@@ -2645,7 +2835,10 @@ def _block(d,b,style,*,toc_heading=False,evidence_page_break=None,original_form=
     if kind=="issued_form":
         original = original_form if original_form is not None else _issued_form_document(b["source_id"])
         body = _prepared_issued_form(b, original, document=d)
-        _copy_form_styles(d, original, body)
+        fallback_font = style.font_family if style is not None else None
+        _copy_form_styles(d, original, body, fallback_font=fallback_font)
+        if fallback_font:
+            _sanitize_missing_fonts(body, fallback_font)
         _keep_form_table_line_height(d, original)
         caption = b.get("caption", "")
         p = None
@@ -3082,7 +3275,7 @@ def _subsection_profile(
     return has_form_or_proof, has_signoff
 
 
-def _render(role,chapters,target,title,names=None):
+def _render(role,chapters,target,title,names=None,approved_edits=None):
     active_names = names or _active_names()
     style=DocumentStyle()
     d=_base_document(SimpleNamespace(style=style,project=SimpleNamespace(name=title)),active_names[role])
@@ -3435,8 +3628,8 @@ def _render(role,chapters,target,title,names=None):
                       and (prev_heading_level is None or cur_level <= prev_heading_level)):
                     business_subform_break = True
             inline_chapter_break = (
-                role == "bid" and i > 0 and kind == "heading" and b.get("level", 1) == 1
-                and bool(_CHAPTER_HEADING_RE.match((b.get("text") or "").strip()))
+                role == "bid" and not cover_chapter and not toc_chapter
+                and i > 0 and kind == "heading" and _is_top_level_chapter_heading(render_block)
                 and previous_break is None and not b.get("page_break_before")
             )
             page_break = (b.get("page_break_before")
@@ -3459,7 +3652,8 @@ def _render(role,chapters,target,title,names=None):
                      original_form=original if (form_role == "self" or kind == "source_section") else None,
                      native_form=native if form_role == "self" else None,
                      section_info=section_info,
-                     force_landscape=wants_landscape if kind in TABLE_BLOCKS else None)
+                     force_landscape=wants_landscape if kind in TABLE_BLOCKS else None,
+                     approved_edits=approved_edits)
             previous_break = p if kind == "break" else None
             if kind in {"break", "heading"}:
                 previous_was_evidence = False
@@ -3873,6 +4067,7 @@ def _publish(db, args, *, allow_degraded=False):
                 }
             if not dest.exists():
                 stage.mkdir()
+                approved_hashes = frozenset(result.get("approved_template_edit_hashes") or ())
                 clean_summary = None
                 try:
                     if __package__:
@@ -3884,7 +4079,11 @@ def _publish(db, args, *, allow_degraded=False):
                     clean_summary = None
                 for role in active:
                     try:
-                        _render(role,render_docs[role],stage/(active[role]+".docx"),title,names=active)
+                        if approved_hashes:
+                            _render(role,render_docs[role],stage/(active[role]+".docx"),title,names=active,
+                                    approved_edits=approved_hashes)
+                        else:
+                            _render(role,render_docs[role],stage/(active[role]+".docx"),title,names=active)
                     except (KeyError,ValueError,IndexError,TypeError) as exc:
                         raise ValueError(f"{role} 出稿失败：{exc}") from exc
         else:

@@ -33,8 +33,38 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 _PROMPT_VERSION = "clean-room-v1"
+_TEMPLATE_AUDIT_VERSION = "template-edit-audit-v1"
 _KEY_ENV = "COMPANY_BID_DEEPSEEK_API_KEY"
+_SEMANTIC_KEY_FILE_ENV = "DSH_BID_SEMANTIC_AUDIT_CREDENTIAL_FILE"
+_REVIEW_KEY_FILE_ENV = "DSH_BID_REVIEW_CREDENTIAL_FILE"
 _ENABLE_ENV = "DSH_BID_CLEAN_ROOM"
+_TEMPLATE_AUDIT_ENABLE_ENV = "DSH_BID_TEMPLATE_AUDIT"
+
+
+def _resolve_api_key() -> str:
+    """Resolve official DeepSeek credential from scoped host file or direct env (never exposed to LLM)."""
+    for env_name in (_SEMANTIC_KEY_FILE_ENV, _REVIEW_KEY_FILE_ENV):
+        raw_path = os.environ.get(env_name, "").strip()
+        if not raw_path:
+            continue
+        try:
+            key_path = Path(raw_path)
+            if key_path.is_file():
+                token = key_path.read_text(encoding="utf-8-sig").strip()
+                if token and len(token) <= 4096 and re.fullmatch(r"\S+", token):
+                    return token
+        except OSError:
+            continue
+    token = os.environ.get(_KEY_ENV, "").strip()
+    if token and len(token) <= 4096 and re.fullmatch(r"\S+", token):
+        return token
+    return ""
+
+
+def has_semantic_audit_credential() -> bool:
+    if os.environ.get(_TEMPLATE_AUDIT_ENABLE_ENV, "1").strip() == "0":
+        return False
+    return bool(_resolve_api_key())
 
 _TODO_MARKER_RE = re.compile(r"【待办-P([0-3])(?:(?:-#(\d+))?\s*[:：]\s*[^【】\n]+|-#(\d+))】")
 _REF_RE = re.compile(r"\[\[(?:page|link):[^\]]+\]\]")
@@ -377,7 +407,7 @@ def clean_bid_docs(
     if not candidates:
         return docs, {"status": "no_candidates", "candidate_count": 0, "applied_count": 0, "changes": []}
 
-    secret = os.environ.get(_KEY_ENV, "").strip()
+    secret = _resolve_api_key()
     if llm_caller is None and not secret:
         return docs, {"status": "skipped_no_credential", "candidate_count": len(candidates), "applied_count": 0, "changes": []}
 
@@ -450,3 +480,234 @@ def clean_bid_docs(
         except Exception:
             pass
     return cleaned_docs, summary
+
+
+# ---------------------------------------------------------------------------
+# Bounded 1-shot LLM semantic auditor for ambiguous template slot edits
+# ---------------------------------------------------------------------------
+
+_TEMPLATE_AUDIT_SYSTEM = """你是招投标合规复核专家。下面是投标系统在填充招标文件原表/原段模板（source_table / source_section）时，未能被纯空白槽规则直接放行的少量“原格/原段修改项”。
+
+请你逐项对照修改前的招标原文（before）与修改后的文本（after），严格判定该修改属于**合法填槽（allow）**还是**违规篡改招标固定条文（reject）**。
+
+【允许 allow】仅限以下合法填槽情形：
+1. 替换招标模板中自带的示范/示例/填写指导文字（如“示例：商务第2页”“例：张三”“如：2024年1月”“由投标人按实际填写”“××公司”“此处填写……”等）为本次真实投标响应、书签页码跳转 `[[link:...]]（第 [[page:...]] 页）` 或红黄待办 `【待办-P*】`；
+2. 在二选一/多选一模板提示语中保留本次适用项并删去不适用项（如“独立投标/联合体投标”“有/无”“法定代表人/委托代理人”等）；
+3. 填入真实信息或待办时，顺手删去紧邻的占位提示词、提示括号或下划线尾巴（如“（投标人名称）”“（采购人名称）”“（签字或盖章）”前的空白占位）；
+4. 将招标示范行/空模板提示替换为符合本项语义的真实列表内容或“本项目不适用”声明（且不改变表头/固定前缀）。
+
+【坚决拒绝 reject】凡出现以下任一情形，一律判 `reject`：
+1. 篡改招标文件已固定的实质性数字、天数、金额、百分比、税率、时间窗口或计量单位（例如把投标有效期“120天”改成“90天”、把“5%”改成“3%”、把“元”改成“万元”、把“近三年”改成“近两年”）；
+2. 改写表头列名、固定标签前缀、强制性承诺条文或法律责任措辞（例如把“无条件接受”改成“视情况接受”、删除或削弱招标固定承诺项）；
+3. 把实质性固定条款整句删空或改成无关内容。
+
+存疑时必须从严判 `reject`。每条都必须输出对应的 `id`、`decision`（`allow` 或 `reject`）和简短中文 `reason`（≤60字）。仅输出符合 Schema 的单个 JSON 对象。"""
+
+
+class TemplateEditVerdict(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    id: str = Field(min_length=1, max_length=120)
+    decision: Literal["allow", "reject"]
+    reason: str = Field(min_length=2, max_length=120)
+
+
+class TemplateEditAuditResponse(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    verdicts: list[TemplateEditVerdict] = Field(default_factory=list, max_length=80)
+
+
+def _call_deepseek_template_audit(
+    items: list[dict[str, Any]], secret: str
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    from company_bid import provider
+    from company_bid.deepseek_pricing import deepseek_cost_cny
+
+    payload = {
+        "edits": [
+            {
+                "id": item["id"],
+                "location": item.get("location", ""),
+                "context": item.get("context", ""),
+                "before": item["before"],
+                "after": item["after"],
+            }
+            for item in items
+        ]
+    }
+    if provider.redact_secret(payload, secret) != payload:
+        raise ValueError("secret_in_payload")
+    config = provider.ChatConfig(
+        provider.DEEPSEEK_DIRECT_ENDPOINT,
+        provider.DEEPSEEK_DIRECT_MODEL,
+        max_attempts=1,
+        timeout_seconds=45,
+        max_input_chars=40000,
+        max_output_tokens=1600,
+        thinking_mode="disabled",
+        reasoning_effort=None,
+    )
+    system = (
+        _TEMPLATE_AUDIT_SYSTEM
+        + "\n严格按此 JSON Schema 输出单个 JSON 对象：\n"
+        + json.dumps(TemplateEditAuditResponse.model_json_schema(), ensure_ascii=False, separators=(",", ":"))
+    )
+    request = provider.build_json_request(config, payload, system)
+    started = datetime.now(timezone.utc)
+    raw = provider.http_request(config.endpoint, request, secret, config.timeout_seconds)
+    if len(raw) > 2 * 1024 * 1024 or secret.encode("utf-8") in raw:
+        raise ValueError("invalid_response")
+    data = json.loads(raw.decode("utf-8"))
+    choice = (data.get("choices") or [{}])[0]
+    content = (choice.get("message") or {}).get("content")
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("empty_content")
+    parsed = TemplateEditAuditResponse.model_validate_json(content, strict=False)
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    cny = deepseek_cost_cny(usage, at=started, model=config.model) if usage else None
+    meta = {
+        "model": config.model,
+        "usage": usage,
+        "cost_cny": str(cny["actual_cost_cny"]) if cny else None,
+        "elapsed_seconds": round((datetime.now(timezone.utc) - started).total_seconds(), 3),
+    }
+    return [v.model_dump() for v in parsed.verdicts], meta
+
+
+def audit_template_edits(
+    pending_edits: list[dict[str, Any]],
+    *,
+    root: Path | None = None,
+    llm_caller=None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+    """Run 1-shot cached LLM semantic verdict on ambiguous template edits; fail-closed on error/offline."""
+    if not pending_edits:
+        return {}, {"status": "no_candidates", "candidate_count": 0, "allowed_count": 0, "rejected_count": 0}
+    if os.environ.get(_TEMPLATE_AUDIT_ENABLE_ENV, "1").strip() == "0" and llm_caller is None:
+        verdicts = {
+            item["id"]: {"decision": "reject", "reason": item.get("fast_error") or "模板固定文字保护"}
+            for item in pending_edits
+        }
+        return verdicts, {"status": "disabled", "candidate_count": len(pending_edits),
+                          "allowed_count": 0, "rejected_count": len(pending_edits)}
+
+    secret = _resolve_api_key()
+    if llm_caller is None and not secret:
+        verdicts = {
+            item["id"]: {"decision": "reject", "reason": item.get("fast_error") or "模板固定文字保护"}
+            for item in pending_edits
+        }
+        return verdicts, {"status": "skipped_no_credential", "candidate_count": len(pending_edits),
+                          "allowed_count": 0, "rejected_count": len(pending_edits)}
+
+    normalized_items = [
+        {
+            "id": str(item["id"]),
+            "location": str(item.get("location") or ""),
+            "context": str(item.get("context") or ""),
+            "before": str(item["before"]),
+            "after": str(item["after"]),
+        }
+        for item in pending_edits[:60]
+    ]
+    cache_key = sha256(
+        json.dumps({"v": _TEMPLATE_AUDIT_VERSION, "edits": normalized_items}, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+    cache_file = (root / "template-audit-cache" / f"{cache_key}.json") if root is not None else None
+    raw_verdicts: list[dict[str, Any]] | None = None
+    call_meta: dict[str, Any] = {}
+    cache_hit = False
+
+    if cache_file is not None and cache_file.is_file():
+        try:
+            cached = json.loads(cache_file.read_text(encoding="utf-8"))
+            if isinstance(cached, dict) and isinstance(cached.get("verdicts"), list):
+                raw_verdicts = cached["verdicts"]
+                call_meta = cached.get("meta") if isinstance(cached.get("meta"), dict) else {}
+                cache_hit = True
+        except Exception:
+            raw_verdicts = None
+
+    if raw_verdicts is None:
+        try:
+            if llm_caller is not None:
+                raw_verdicts, call_meta = llm_caller(normalized_items)
+            else:
+                raw_verdicts, call_meta = _call_deepseek_template_audit(normalized_items, secret)
+            if cache_file is not None:
+                cache_file.parent.mkdir(parents=True, exist_ok=True)
+                cache_file.write_text(
+                    json.dumps({"cache_key": cache_key, "verdicts": raw_verdicts, "meta": call_meta},
+                               ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+        except (Exception, ValidationError) as exc:
+            # Fail-closed: never allow unverified edits when semantic audit fails
+            verdicts = {
+                item["id"]: {
+                    "decision": "reject",
+                    "reason": item.get("fast_error") or "模板语义核验暂不可用，已按固定文字保护退回",
+                }
+                for item in pending_edits
+            }
+            summary = {
+                "status": "error_fail_closed",
+                "error": type(exc).__name__,
+                "candidate_count": len(pending_edits),
+                "allowed_count": 0,
+                "rejected_count": len(pending_edits),
+            }
+            if root is not None:
+                try:
+                    (root / "template-audit.private.json").write_text(
+                        json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
+                    )
+                except Exception:
+                    pass
+            return verdicts, summary
+
+    by_id: dict[str, dict[str, Any]] = {}
+    for row in raw_verdicts:
+        if not isinstance(row, dict):
+            continue
+        vid = str(row.get("id") or "").strip()
+        dec = row.get("decision")
+        if vid and dec in {"allow", "reject"} and vid not in by_id:
+            by_id[vid] = {"decision": dec, "reason": str(row.get("reason") or "")[:120]}
+
+    verdicts: dict[str, dict[str, Any]] = {}
+    audit_rows: list[dict[str, Any]] = []
+    for item in pending_edits:
+        vid = str(item["id"])
+        verdict = by_id.get(vid) or {
+            "decision": "reject",
+            "reason": item.get("fast_error") or "模板语义核验未给出放行结论，已按固定文字保护退回",
+        }
+        verdicts[vid] = verdict
+        audit_rows.append({
+            "id": vid,
+            "location": str(item.get("location") or ""),
+            "decision": verdict["decision"],
+            "reason": verdict["reason"],
+            "before": str(item["before"])[:120],
+            "after": str(item["after"])[:120],
+        })
+
+    allowed_cnt = sum(1 for v in verdicts.values() if v["decision"] == "allow")
+    rejected_cnt = len(verdicts) - allowed_cnt
+    summary = {
+        "status": "audited",
+        "cache_hit": cache_hit,
+        "candidate_count": len(pending_edits),
+        "allowed_count": allowed_cnt,
+        "rejected_count": rejected_cnt,
+        "meta": call_meta,
+        "items": audit_rows,
+    }
+    if root is not None:
+        try:
+            (root / "template-audit.private.json").write_text(
+                json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        except Exception:
+            pass
+    return verdicts, summary

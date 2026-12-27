@@ -6,6 +6,7 @@ from decimal import Decimal
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import unicodedata
 
@@ -53,6 +54,7 @@ SOFT_WARNING_RULES = frozenset({
     "cover_handling_note",
     "stale_field_refresh_note",
     "bid_internal_meta_leakage",
+    "duplicate_paste_box_grid",
     "empty_shell_mandatory_self_draft",
     "template_parenthesis_truncation",
     "performance_sequence_mismatch",
@@ -3363,7 +3365,7 @@ def word_response_tables(loaded_knowledge):
                     yield source_id, block["block"]
 
 
-def _validate_source_table_edits(block, original_rows, *, fillable_allowed=None, pdf=False):
+def _validate_source_table_edits(block, original_rows, *, fillable_allowed=None, pdf=False, deferred=None):
     """Validate fills/cell_edits against original cells with draft's edit semantics."""
     if __package__:
         from . import draft
@@ -3411,17 +3413,42 @@ def _validate_source_table_edits(block, original_rows, *, fillable_allowed=None,
     for (er, ec), ops in edits_by_cell.items():
         original_cell = original_rows[er][ec]
         original_text = "" if original_cell is None else str(original_cell)
-        draft._apply_plain_text_edits(original_text, ops)
+        draft._apply_plain_text_edits(original_text, ops, deferred=deferred)
 
 
-def _check_docx_response_tables(loaded_knowledge, docs, findings):
+def _check_docx_response_tables(loaded_knowledge, docs, findings, *, root=None, approved_hashes=None):
     docx = {source_id: (source, blocks) for source_id, source, blocks in _official_docx(loaded_knowledge)}
     primary = _main_source_id(loaded_knowledge)
     bid = docs.get("bid", [])
     mounted = set()
     whole_attachments = set()
     doc_cache = {}
+    if __package__:
+        from . import clean_room as _clean_room
+    else:
+        import clean_room as _clean_room
+    use_semantic_audit = _clean_room.has_semantic_audit_credential()
+    pending_semantic: list[dict] = []
+
+    def _enqueue_deferred(deferred_items, *, key, index, rule, extra_fields, issue_prefix, action, context):
+        for item in deferred_items:
+            pending_semantic.append({
+                "id": f"{key}:block:{index}:{len(pending_semantic) + 1}",
+                "location": item["label"],
+                "before": item["before"],
+                "after": item["after"],
+                "pair_hash": item["pair_hash"],
+                "fast_error": item.get("fast_error") or "",
+                "context": context,
+                "finding_base": {
+                    "doc": "bid", "key": key, "location": f"block:{index}",
+                    "rule": rule, **extra_fields, "action": action,
+                },
+                "issue_prefix": issue_prefix,
+            })
+
     for key, blocks in bid:
+        chapter_heading = next((str(b.get("text") or "").strip()[:60] for b in blocks if b.get("type") in {"heading", "title"}), key)
         for index, block in enumerate(blocks, 1):
             if block["type"] == "issued_form" and block.get("source_id") != primary:
                 whole_attachments.add(block.get("source_id"))
@@ -3439,7 +3466,16 @@ def _check_docx_response_tables(loaded_knowledge, docs, findings):
                         from . import draft
                     else:
                         import draft
-                    draft._prepared_docx_section(block, doc_cache[source_id], sec_info)
+                    local_deferred = [] if use_semantic_audit else None
+                    draft._prepared_docx_section(block, doc_cache[source_id], sec_info, deferred=local_deferred)
+                    if local_deferred:
+                        _enqueue_deferred(
+                            local_deferred, key=key, index=index, rule="docx_source_section_invalid",
+                            extra_fields={"source_id": source_id},
+                            issue_prefix="source_section 克隆原段语义复核未通过",
+                            action="核对 source_section.edits，确保仅替换模板占位/示范文字，不篡改招标固定条款、数字或单位。",
+                            context=f"章节《{chapter_heading}》source_section 原段",
+                        )
                 except (AttributeError, KeyError, TypeError, ValueError) as exc:
                     findings.append({
                         "doc": "bid", "key": key, "location": f"block:{index}",
@@ -3458,7 +3494,19 @@ def _check_docx_response_tables(loaded_knowledge, docs, findings):
                     original_rows = [list(row) for row in (native.get("rows") or [])]
                     if not original_rows:
                         raise ValueError()
-                    _validate_source_table_edits(block, original_rows, pdf=True)
+                    local_deferred = [] if use_semantic_audit else None
+                    _validate_source_table_edits(block, original_rows, pdf=True, deferred=local_deferred)
+                    if local_deferred:
+                        _enqueue_deferred(
+                            local_deferred, key=key, index=index, rule="pdf_source_table_invalid",
+                            extra_fields={
+                                "source_id": block.get("source_id"),
+                                "page": block.get("page"), "table": block.get("table"),
+                            },
+                            issue_prefix="PDF 原表 cell_edits 语义复核未通过",
+                            action="仅在原格替换占位或示范文字，严禁改写招标固定数字、单位或条文。",
+                            context=f"章节《{chapter_heading}》PDF原表",
+                        )
                 except (AttributeError, IndexError, KeyError, TypeError, ValueError):
                     findings.append({
                         "doc": "bid", "key": key, "location": f"block:{index}",
@@ -3485,7 +3533,10 @@ def _check_docx_response_tables(loaded_knowledge, docs, findings):
                 allowed = {(slot["row"], slot["column"]) for slot in native.get("fillable_slots", [])}
                 original_rows = [list(row) for row in (native.get("rows") or [])]
                 mounted.add((source_id, number))
-                _validate_source_table_edits(block, original_rows, fillable_allowed=allowed, pdf=False)
+                local_deferred = [] if use_semantic_audit else None
+                _validate_source_table_edits(
+                    block, original_rows, fillable_allowed=allowed, pdf=False, deferred=local_deferred
+                )
                 extra_rows = block.get("append_rows", [])
                 if extra_rows:
                     expected_cols = len(native["rows"][0]) if native.get("rows") else 0
@@ -3493,6 +3544,14 @@ def _check_docx_response_tables(loaded_knowledge, docs, findings):
                         not isinstance(r, list) or len(r) != expected_cols for r in extra_rows
                     ):
                         raise ValueError()
+                if local_deferred:
+                    _enqueue_deferred(
+                        local_deferred, key=key, index=index, rule="docx_source_table_invalid",
+                        extra_fields={"source_id": source_id, "blocks": [number]},
+                        issue_prefix="DOCX 原表 cell_edits 语义复核未通过",
+                        action="仅在原格替换占位或示范文字，严禁改写固定表头、单位或既定数字。",
+                        context=f"章节《{chapter_heading}》DOCX原表块{number}",
+                    )
             except (AttributeError, KeyError, TypeError, ValueError):
                 findings.append({
                     "doc": "bid", "key": key, "location": f"block:{index}",
@@ -3501,6 +3560,49 @@ def _check_docx_response_tables(loaded_knowledge, docs, findings):
                     "action": "用 bid_tender_docx 核对 source_id、表格块号和 fillable_slots，保留固定文字及合并区；cell_edits 均须基于原格原文定位。",
                 })
                 continue
+        # Structural anti-duplication guard (zero keyword regex): if a chapter already clones a
+        # tender source_section containing embedded OOXML textbox frames (<w:txbxContent>),
+        # adding a placeholder-only image_grid in the same chapter duplicates pasting boxes.
+        section_frames = []
+        for blk in blocks:
+            if blk.get("type") != "source_section":
+                continue
+            sid = blk.get("source_id")
+            sb, eb = blk.get("start_block"), blk.get("end_block")
+            if sid in docx and isinstance(sb, int) and isinstance(eb, int):
+                for item in docx[sid][1][max(0, sb - 1):eb]:
+                    if item.get("type") == "paragraph" and item.get("textbox_frames"):
+                        section_frames.extend(item["textbox_frames"])
+        if section_frames:
+            for index, blk in enumerate(blocks, 1):
+                if blk.get("type") != "image_grid":
+                    continue
+                cells = blk.get("cells") or []
+                has_real_image = any(
+                    isinstance(c, dict) and (c.get("evidence_id") or c.get("evidence_ids") or c.get("group_id"))
+                    for c in cells
+                )
+                if not has_real_image:
+                    preview = "、".join(dict.fromkeys(f[:24] for f in section_frames[:4]))
+                    findings.append({
+                        "doc": "bid", "key": key, "location": f"block:{index}",
+                        "rule": "duplicate_paste_box_grid",
+                        "issue": f"本章所克隆的招标原段已自带原件文本框粘贴框（{preview}），下方又追加了空白 image_grid，会导致证件粘贴框重复。",
+                        "action": "删除多余的 image_grid，保留原件文本框粘贴框，并在下方用简洁红黄待办提醒经办粘贴扫描件即可。",
+                    })
+    if pending_semantic:
+        verdicts, _audit_summary = _clean_room.audit_template_edits(pending_semantic, root=root)
+        for rec in pending_semantic:
+            verdict = verdicts.get(rec["id"]) or {}
+            if verdict.get("decision") == "allow":
+                if approved_hashes is not None:
+                    approved_hashes.add(rec["pair_hash"])
+            else:
+                reason = verdict.get("reason") or rec["fast_error"] or "改写了招标固定文字、单位或既定数字"
+                findings.append({
+                    **rec["finding_base"],
+                    "issue": f"{rec['issue_prefix']}（{rec['location']}：{reason}）。",
+                })
     for source_id, number in word_response_tables(loaded_knowledge):
         if source_id not in whole_attachments and (source_id, number) not in mounted:
             findings.append({
@@ -4904,11 +5006,15 @@ def verify_semi_finished(manifest_path, docs: dict, root, title: str, *, write_s
             "action": "请检查冻结来源清单、原件完整性及扫描页 OCR 记录后重新核验。",
         })
 
+    approved_hashes: set[str] = set()
     todo_counts = _check_todo_markers(docs, findings)
     _check_toc_and_bookmarks(docs, findings)
     _check_prescribed_response_order(docs, loaded_knowledge, findings)
     _check_native_response_forms(loaded_knowledge, docs, findings)
-    _check_docx_response_tables(loaded_knowledge, docs, findings)
+    _check_docx_response_tables(
+        loaded_knowledge, docs, findings,
+        root=Path(root) if root else None, approved_hashes=approved_hashes,
+    )
     _check_performance_sequence(docs, findings)
     _check_performance_attachment_order(docs, loaded_knowledge, findings)
     _check_template_parentheses(docs, findings)
@@ -4938,7 +5044,7 @@ def verify_semi_finished(manifest_path, docs: dict, root, title: str, *, write_s
 
     tiers = summarize_tiers(deduped)
     units_by_doc = {role: sum(len(blocks) for _, blocks in chapters) for role, chapters in docs.items()}
-    return {
+    result = {
         "passed": not deduped,
         "version": GUARDRAIL_VERSION,
         "mode": "semi_finished",
@@ -4958,3 +5064,6 @@ def verify_semi_finished(manifest_path, docs: dict, root, title: str, *, write_s
         },
         "findings": deduped,
     }
+    if approved_hashes:
+        result["approved_template_edit_hashes"] = sorted(approved_hashes)
+    return result

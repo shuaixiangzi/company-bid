@@ -1235,7 +1235,7 @@ def _last_publish_title(output: Path, fallback: str) -> str:
 def _rescue_unpublished_draft(
     ctx, harness: Path, manifest_path: str | None, output: Path, title: str,
     env: dict, work: Path, store, work_id: str, guard, deadline: float,
-    *, allow_degraded: bool, write_scope: str | None = None,
+    *, allow_degraded: bool, write_scope: str | None = None, credential: str | None = None,
 ) -> tuple[str | None, str | None]:
     """Run host-side publish if the model exited cleanly with unpublished chapters or post-publish edits."""
     reason = _draft_needs_host_publish(output)
@@ -1253,7 +1253,7 @@ def _rescue_unpublished_draft(
     effective_title = _last_publish_title(output, title)
     rescued = _try_host_publish(
         ctx, harness, manifest_path, output, effective_title, env, work, guard, deadline,
-        allow_degraded=allow_degraded, write_scope=write_scope,
+        allow_degraded=allow_degraded, write_scope=write_scope, credential=credential,
     )
     if not rescued or not rescued.get("version"):
         fail_status, fail_reason = _read_host_publish_failure(output)
@@ -1470,7 +1470,7 @@ def _run_revise(ctx, data, revise_cfg: dict, backend: str, harness: Path, store,
             )
             fallback = _try_host_publish(
                 ctx, harness, manifest["path"], output, title, env, work, guard, deadline,
-                allow_degraded=allow_degraded,
+                allow_degraded=allow_degraded, credential=credential,
             )
             if not fallback or not fallback.get("version"):
                 fail_status, fail_reason = _read_host_publish_failure(output)
@@ -1519,7 +1519,7 @@ def _run_revise(ctx, data, revise_cfg: dict, backend: str, harness: Path, store,
         if host_published_version is None:
             rescued_ver, rescued_mode = _rescue_unpublished_draft(
                 ctx, harness, manifest["path"], output, title, env, work, store, work_id, guard, deadline,
-                allow_degraded=allow_degraded,
+                allow_degraded=allow_degraded, credential=credential,
             )
             if rescued_ver is not None:
                 host_published_version = rescued_ver
@@ -1607,6 +1607,19 @@ def _run_revise(ctx, data, revise_cfg: dict, backend: str, harness: Path, store,
                 "applied_count": int(ca.get("applied_count") or 0),
                 "counts_by_action": ca.get("counts_by_action") or {},
                 "cost_cny": (ca.get("meta") or {}).get("cost_cny"),
+            }
+        except Exception:
+            pass
+    tpl_audit_path = output / "template-audit.private.json"
+    if tpl_audit_path.is_file():
+        try:
+            ta = _json(tpl_audit_path)
+            stats["template_audit_summary"] = {
+                "status": ta.get("status"),
+                "candidate_count": int(ta.get("candidate_count") or 0),
+                "allowed_count": int(ta.get("allowed_count") or 0),
+                "rejected_count": int(ta.get("rejected_count") or 0),
+                "cost_cny": (ta.get("meta") or {}).get("cost_cny"),
             }
         except Exception:
             pass
@@ -1828,6 +1841,19 @@ def _run_continue(ctx, data, continue_cfg: dict, backend: str, harness: Path, st
             }
         except Exception:
             pass
+    tpl_audit_path = output / "template-audit.private.json"
+    if tpl_audit_path.is_file():
+        try:
+            ta = _json(tpl_audit_path)
+            stats["template_audit_summary"] = {
+                "status": ta.get("status"),
+                "candidate_count": int(ta.get("candidate_count") or 0),
+                "allowed_count": int(ta.get("allowed_count") or 0),
+                "rejected_count": int(ta.get("rejected_count") or 0),
+                "cost_cny": (ta.get("meta") or {}).get("cost_cny"),
+            }
+        except Exception:
+            pass
     refs = {role: ctx.store_bytes(_DOCUMENTS[role][0], blob, DOCX_MEDIA_TYPE) for role, blob in docs.items()}
     return {"files": refs, "semi_finished_summary": stats}
 
@@ -2029,7 +2055,7 @@ def run_semi_finished(ctx, data) -> dict:
             if host_published_version is None:
                 rescued_ver, rescued_mode = _rescue_unpublished_draft(
                     ctx, harness, manifest.get("path"), output, title, env, work, store, work_id, guard, deadline,
-                    allow_degraded=True, write_scope=write_scope,
+                    allow_degraded=True, write_scope=write_scope, credential=credential,
                 )
                 if rescued_ver is not None:
                     host_published_version = rescued_ver
@@ -2132,6 +2158,19 @@ def run_semi_finished(ctx, data) -> dict:
                 "applied_count": int(ca.get("applied_count") or 0),
                 "counts_by_action": ca.get("counts_by_action") or {},
                 "cost_cny": (ca.get("meta") or {}).get("cost_cny"),
+            }
+        except Exception:
+            pass
+    tpl_audit_path = output / "template-audit.private.json"
+    if tpl_audit_path.is_file():
+        try:
+            ta = _json(tpl_audit_path)
+            stats["template_audit_summary"] = {
+                "status": ta.get("status"),
+                "candidate_count": int(ta.get("candidate_count") or 0),
+                "allowed_count": int(ta.get("allowed_count") or 0),
+                "rejected_count": int(ta.get("rejected_count") or 0),
+                "cost_cny": (ta.get("meta") or {}).get("cost_cny"),
             }
         except Exception:
             pass

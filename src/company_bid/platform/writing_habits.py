@@ -98,7 +98,7 @@ _RAW_DEFAULT_WRITING_HABITS: tuple[dict[str, Any], ...] = (
         "is_builtin": True,
         "sort_order": 30,
         "trigger_hint": "法定代表人身份证明或授权委托书附身份证复印件，且招标未提供原表粘贴框时，双列并排紧凑展示。",
-        "when_to_skip": "若招标文件格式章已自带身份证粘贴框原表，或文字明确要求单面独立成页、上下排列等特定摆放方式，必须严格沿用招标原表与规定，跳过本习惯。",
+        "when_to_skip": "若招标文件格式章已自带身份证粘贴框原表或段落内嵌文本框（bid_tender_docx 标有 textbox_frames），或文字明确要求单面独立成页、上下排列等特定摆放方式，必须严格沿用招标原式，跳过本习惯。",
         "visual_config": {
             "kind": "image_grid",
             "columns": 2,

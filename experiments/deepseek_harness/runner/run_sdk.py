@@ -45,6 +45,7 @@ _HARNESS_RETRIEVAL_ENV = (
     "COMPANY_BID_WPS_REQUIRED",
     "DSH_WPS_AVAILABLE",
     "DSH_WPS_DEGRADED_REASON",
+    "DSH_BID_SEMANTIC_AUDIT_CREDENTIAL_FILE",
 )
 SYSTEM_PROMPT = "你是负责当前委托任务的助手。只使用当前会话提供的任务和工具。"
 
@@ -272,6 +273,7 @@ def verify_platform_settlement(args, run_dir, env):
     script = Path(__file__).with_name("settle-platform.mjs")
     settlement_env = {name: value for name, value in env.items()
                       if name not in ("DEEPSEEK_API_KEY", "BID_PLATFORM_BUDGET",
+                                      "DSH_BID_SEMANTIC_AUDIT_CREDENTIAL_FILE",
                                       "COMPANY_BID_M2_DSN", "COMPANY_BID_DASHSCOPE_API_KEY",
                                       "COMPANY_BID_WPS_REMOTE_TOKEN")}
     timeout = min(10, budget["deadline"] / 1000 - time.time())
@@ -329,11 +331,21 @@ def run(args):
         str(args.node), "--import", Path(__file__).with_name("verify-wire.mjs").as_uri(),
         str(args.cli), "--profile", "sdk-minimal", "--patch", str(overlay),
     ]
-    if platform_budget := getattr(args, "platform_budget", None):
+    platform_budget = getattr(args, "platform_budget", None)
+    if platform_budget:
         if args.resume or args.enable_claim_review or args.enable_mcp_ocr:
             raise ValueError("Platform runs use a fresh two-document session without external review or OCR")
         env["BID_PLATFORM_BUDGET"] = str(platform_budget)
         launch[3:3] = ["--import", Path(__file__).with_name("budget-v3.mjs").as_uri()]
+    semantic_key_file: Path | None = None
+    if platform_budget and api_key:
+        semantic_key_file = run_dir / ".semantic-audit.key"
+        semantic_key_file.write_text(api_key, encoding="utf-8")
+        try:
+            os.chmod(semantic_key_file, 0o600)
+        except OSError:
+            pass
+        env["DSH_BID_SEMANTIC_AUDIT_CREDENTIAL_FILE"] = str(semantic_key_file)
     started = time.monotonic()
     # Prevent an automatically rerun prompt if the caller stops after the
     # durable receipt but before the corresponding turn terminal.
@@ -344,60 +356,67 @@ def run(args):
             record = json.loads(line)
             if record.get("event") == "prompt_intent" and record["prompt_sha256"] == prompt_sha256:
                 raise ValueError("This prompt has already been sent or attempted on the same session")
-    with subprocess.Popen(
-        launch, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE, encoding="utf-8", errors="replace", bufsize=1,
-    ) as process:
-        from threading import Thread
+    try:
+        with subprocess.Popen(
+            launch, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, encoding="utf-8", errors="replace", bufsize=1,
+        ) as process:
+            from threading import Thread
 
-        def copy_runtime_stderr():
-            with log_path.open("a", encoding="utf-8") as output:
-                for line in process.stderr:
-                    output.write(line.replace(api_key, "[REDACTED]"))
-                    output.flush()
+            def copy_runtime_stderr():
+                with log_path.open("a", encoding="utf-8") as output:
+                    for line in process.stderr:
+                        output.write(line.replace(api_key, "[REDACTED]"))
+                        output.flush()
 
-        drain_stderr = Thread(target=copy_runtime_stderr, daemon=True)
-        drain_stderr.start()
-        sdk = HarnessSdk(process, trace, reply_path, args.session_id, args.mcp_namespace, api_key)
-        try:
-            sdk.record(
-                event="runtime_start", harness_version=OFFICIAL_DSH_VERSION, resumed=args.resume,
-                host_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-            )
-            initialized = sdk.request("initialize", {
-                "cwd": str(cwd), "provider": PROVIDER, "model": MODEL,
-                "reasoningEffort": args.effort,
-            })
-            sdk.record(event="runtime_initialized", **initialized)
-            if args.resume:
-                sdk.request("session/resume", {"sessionId": args.session_id})
-                sdk.record(event="runtime_resumed")
-            if prompt:
-                sdk.record(event="prompt_intent", prompt_sha256=prompt_sha256)
-                receipt = sdk.request("session/prompt", {
-                    "sessionId": args.session_id,
-                    "contentBlocks": [{"type": "text", "text": prompt.decode("utf-8-sig")}],
+            drain_stderr = Thread(target=copy_runtime_stderr, daemon=True)
+            drain_stderr.start()
+            sdk = HarnessSdk(process, trace, reply_path, args.session_id, args.mcp_namespace, api_key)
+            try:
+                sdk.record(
+                    event="runtime_start", harness_version=OFFICIAL_DSH_VERSION, resumed=args.resume,
+                    host_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+                )
+                initialized = sdk.request("initialize", {
+                    "cwd": str(cwd), "provider": PROVIDER, "model": MODEL,
+                    "reasoningEffort": args.effort,
                 })
-                sdk.record(event="prompt_receipt", **receipt)
-                sdk.request("session/wait", {"sessionId": args.session_id})
-            sdk.request("shutdown")
-            returncode = process.wait(timeout=25)
-            sdk.record(
-                event="runtime_finished", returncode=returncode, finish_reason=sdk.turn_terminal,
-                elapsed_ms=round((time.monotonic() - started) * 1000),
-            )
-        except (OSError, RuntimeError, ValueError) as exc:
-            sdk.record(
-                event="runtime_error", error_type=type(exc).__name__,
-                error=str(exc).replace(api_key, "[REDACTED]"),
-                elapsed_ms=round((time.monotonic() - started) * 1000),
-            )
-            raise
-        finally:
-            if process.poll() is None:
-                process.terminate()
-                process.wait(timeout=25)
-            drain_stderr.join(timeout=10)
+                sdk.record(event="runtime_initialized", **initialized)
+                if args.resume:
+                    sdk.request("session/resume", {"sessionId": args.session_id})
+                    sdk.record(event="runtime_resumed")
+                if prompt:
+                    sdk.record(event="prompt_intent", prompt_sha256=prompt_sha256)
+                    receipt = sdk.request("session/prompt", {
+                        "sessionId": args.session_id,
+                        "contentBlocks": [{"type": "text", "text": prompt.decode("utf-8-sig")}],
+                    })
+                    sdk.record(event="prompt_receipt", **receipt)
+                    sdk.request("session/wait", {"sessionId": args.session_id})
+                sdk.request("shutdown")
+                returncode = process.wait(timeout=25)
+                sdk.record(
+                    event="runtime_finished", returncode=returncode, finish_reason=sdk.turn_terminal,
+                    elapsed_ms=round((time.monotonic() - started) * 1000),
+                )
+            except (OSError, RuntimeError, ValueError) as exc:
+                sdk.record(
+                    event="runtime_error", error_type=type(exc).__name__,
+                    error=str(exc).replace(api_key, "[REDACTED]"),
+                    elapsed_ms=round((time.monotonic() - started) * 1000),
+                )
+                raise
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    process.wait(timeout=25)
+                drain_stderr.join(timeout=10)
+    finally:
+        if semantic_key_file is not None:
+            try:
+                semantic_key_file.unlink(missing_ok=True)
+            except OSError:
+                pass
     if platform_budget:
         verify_platform_settlement(args, run_dir, env)
     print(f"SDK result: {sdk.turn_terminal or 'no_new_turn'}; evidence: {run_dir}", flush=True)

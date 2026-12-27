@@ -483,9 +483,52 @@ def _docx_table(table):
             "merges": sorted(merges), "_cell_anchors": {tuple(box[:2]) for box in locations.values()}}
 
 
+_MC_NS = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
+_W_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+
+
+def _extract_docx_textboxes(p_elem):
+    """Extract visible text from OOXML TextBox shapes (<w:txbxContent>) inside a paragraph.
+
+    Walks <mc:AlternateContent> using only <mc:Choice> (falling back to <mc:Fallback>
+    only when Choice is absent) so dual DrawingML+VML boxes are never double-counted.
+    """
+    frames = []
+
+    def _collect(node):
+        tag = node.tag
+        if tag == f"{_MC_NS}AlternateContent":
+            choice = node.find(f"{_MC_NS}Choice")
+            if choice is not None:
+                _collect(choice)
+                return
+            fallback = node.find(f"{_MC_NS}Fallback")
+            if fallback is not None:
+                _collect(fallback)
+            return
+        if tag == f"{_W_NS}txbxContent":
+            parts = []
+            for p_node in node.findall(f"{_W_NS}p"):
+                pt = "".join(t.text or "" for t in p_node.findall(f".//{_W_NS}t")).strip()
+                if pt:
+                    parts.append(pt)
+            joined = " ".join(parts).strip()
+            if joined:
+                frames.append(joined)
+            return
+        for child in node:
+            _collect(child)
+
+    _collect(p_elem)
+    return frames
+
+
 def _docx_paragraph(paragraph):
     style = paragraph.style
     result = {"type": "paragraph", "text": paragraph.text, "paragraph_kind": "paragraph"}
+    textbox_frames = _extract_docx_textboxes(paragraph._p)
+    if textbox_frames:
+        result["textbox_frames"] = textbox_frames
     if style is not None:
         result["style"] = style.name
     direct_ppr = paragraph._p.find(qn("w:pPr"))
@@ -1163,7 +1206,7 @@ class Knowledge:
         header.update(is_main=self.main_tender == {"format": "docx", "source_id": source_id}, block_count=len(blocks))
         structure_keys = (
             "block", "type", "paragraph_kind", "heading_level", "style",
-            "page_break", "align", "indent_chars",
+            "page_break", "align", "indent_chars", "textbox_frames",
         )
         if block is None:
             if end_block is not None:
@@ -1173,7 +1216,11 @@ class Knowledge:
             for item in blocks:
                 if item["type"] == "paragraph":
                     text = item["text"]
-                    summary = {"preview": text[:_DOCX_PREVIEW_LENGTH]}
+                    if not text.strip() and item.get("textbox_frames"):
+                        preview_src = "[原件文本框] " + " / ".join(item["textbox_frames"])
+                        summary = {"preview": preview_src[:_DOCX_PREVIEW_LENGTH]}
+                    else:
+                        summary = {"preview": text[:_DOCX_PREVIEW_LENGTH]}
                     if len(text) > _DOCX_PREVIEW_LENGTH:
                         summary.update(truncated=True, text_length=len(text))
                 else:

@@ -422,3 +422,404 @@ def test_knowledge_exposes_letter_template_index_and_on_demand_tool(tmp_path: Pa
     # Tool spec registered in tool_specs()
     spec_names = {s["name"] for s in knowledge.tool_specs()}
     assert "bid_company_letter_templates" in spec_names
+
+
+# ---------------------------------------------------------------------------
+# 4. DOCX OOXML TextBox exposure & duplicate paste-box guard
+# ---------------------------------------------------------------------------
+
+
+def test_docx_textbox_frames_exposure_dedup_and_duplicate_grid_guard(tmp_path: Path):
+    from docx.oxml import parse_xml
+
+    doc = Document()
+    doc.add_paragraph("法定代表人身份证明")
+    p = doc.add_paragraph()
+    # Embed an AlternateContent with identical Choice & Fallback w:txbxContent + a second box
+    ns = (
+        'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+        'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" '
+        'xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" '
+        'xmlns:v="urn:schemas-microsoft-com:vml" '
+        'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+        'xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"'
+    )
+    box_xml = f"""
+    <w:r {ns}>
+      <mc:AlternateContent>
+        <mc:Choice Requires="wps">
+          <w:drawing>
+            <wp:inline>
+              <a:graphic><a:graphicData><wps:wsp><wps:txbx>
+                <w:txbxContent><w:p><w:r><w:t>法定代表人身份证正面（国徽面）</w:t></w:r></w:p></w:txbxContent>
+              </wps:txbx></wps:wsp></a:graphicData></a:graphic>
+            </wp:inline>
+          </w:drawing>
+        </mc:Choice>
+        <mc:Fallback>
+          <w:pict><v:shape><v:textbox>
+            <w:txbxContent><w:p><w:r><w:t>法定代表人身份证正面（国徽面）</w:t></w:r></w:p></w:txbxContent>
+          </v:textbox></v:shape></w:pict>
+        </mc:Fallback>
+      </mc:AlternateContent>
+      <w:pict><v:shape><v:textbox>
+        <w:txbxContent><w:p><w:r><w:t>法定代表人身份证反面（人像面）</w:t></w:r></w:p></w:txbxContent>
+      </v:textbox></v:shape></w:pict>
+    </w:r>
+    """
+    p._p.append(parse_xml(box_xml))
+    doc.add_paragraph("投标人：____（盖单位章）")
+
+    buf = BytesIO()
+    doc.save(buf)
+    raw_bytes = buf.getvalue()
+
+    blocks = knowledge.Knowledge._docx_blocks(raw_bytes)
+    assert blocks[1]["type"] == "paragraph"
+    assert blocks[1]["text"] == ""
+    assert blocks[1]["textbox_frames"] == [
+        "法定代表人身份证正面（国徽面）",
+        "法定代表人身份证反面（人像面）",
+    ]
+    fake_k = SimpleNamespace(
+        main_tender={"format": "docx", "source_id": "t1"},
+        docx_rows={"t1": {"title": "tender.docx", "role": "tender"}},
+        docx_blocks={"t1": blocks},
+        _docx_source=lambda sid: sid,
+    )
+    list_view = knowledge.Knowledge._docx_view(fake_k, source_id="t1", offset=0, limit=10)
+    assert list_view["items"][1]["textbox_frames"] == blocks[1]["textbox_frames"]
+    assert "[原件文本框]" in list_view["items"][1]["preview"]
+
+    # Guardrail check: placeholder-only image_grid in same chapter triggers duplicate_paste_box_grid
+    loaded = SimpleNamespace(
+        main_tender={"format": "docx", "source_id": "t1"},
+        docx_rows={"t1": {"title": "tender.docx", "role": "tender"}},
+        docx_blocks={"t1": blocks},
+        tender_docx_bytes=lambda sid: raw_bytes,
+        docx_section_blocks=lambda sid, sb, eb: {
+            "source_id": sid, "start_block": sb, "end_block": eb,
+            "blocks": blocks[sb - 1:eb],
+        },
+    )
+    docs_dup = {
+        "bid": [(
+            "ch2_legal",
+            [
+                {"type": "heading", "level": 1, "text": "二、法定代表人身份证明"},
+                {"type": "source_section", "source_id": "t1", "start_block": 1, "end_block": 3},
+                {
+                    "type": "image_grid", "columns": 2,
+                    "cells": [
+                        {"label": "正面", "placeholder": "【待办-P2：粘贴正面】"},
+                        {"label": "反面", "placeholder": "【待办-P2：粘贴反面】"},
+                    ],
+                },
+            ],
+        )]
+    }
+    findings_dup: list[dict] = []
+    guardrail._check_docx_response_tables(loaded, docs_dup, findings_dup)
+    assert any(f["rule"] == "duplicate_paste_box_grid" for f in findings_dup)
+
+    # Removing the redundant empty grid -> 0 duplicate findings
+    docs_clean = {"bid": [("ch2_legal", docs_dup["bid"][0][1][:2])]}
+    findings_clean: list[dict] = []
+    guardrail._check_docx_response_tables(loaded, docs_clean, findings_clean)
+    assert not any(f["rule"] == "duplicate_paste_box_grid" for f in findings_clean)
+
+    # An image_grid that mounts a REAL evidence scan is NOT flagged as an empty duplicate placeholder
+    docs_real_img = {
+        "bid": [(
+            "ch2_legal",
+            [
+                docs_dup["bid"][0][1][0],
+                docs_dup["bid"][0][1][1],
+                {
+                    "type": "image_grid", "columns": 2,
+                    "cells": [
+                        {"label": "正面", "evidence_id": "ev_id_front"},
+                        {"label": "反面", "evidence_id": "ev_id_back"},
+                    ],
+                },
+            ],
+        )]
+    }
+    findings_real: list[dict] = []
+    guardrail._check_docx_response_tables(loaded, docs_real_img, findings_real)
+    assert not any(f["rule"] == "duplicate_paste_box_grid" for f in findings_real)
+
+
+# ---------------------------------------------------------------------------
+# 5. Cloned source_section typography normalization & table missing-font cleanup
+# ---------------------------------------------------------------------------
+
+
+def test_cloned_source_section_typography_and_table_missing_font_cleanup():
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    from company_bid.models import DocumentStyle
+
+    src = Document()
+    # Set obscure missing font + 10.5pt + 1.31x spacing on Normal style (mirrors real tender DOCX)
+    normal_el = src.styles["Normal"]._element
+    n_ppr = normal_el.get_or_add_pPr()
+    n_sp = n_ppr.get_or_add_spacing()
+    n_sp.set(qn("w:line"), "315")
+    n_sp.set(qn("w:lineRule"), "auto")
+    n_rpr = normal_el.get_or_add_rPr()
+    n_rf = n_rpr.get_or_add_rFonts()
+    for a in ("ascii", "hAnsi", "eastAsia", "cs"):
+        n_rf.set(qn(f"w:{a}"), "方正仿宋简体")
+    n_sz = OxmlElement("w:sz")
+    n_sz.set(qn("w:val"), "21")
+    n_rpr.append(n_sz)
+
+    # P1: Centered large letter title (18pt bold)
+    p_title = src.add_paragraph()
+    p_title.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    r_title = p_title.add_run("保密承诺书")
+    r_title.bold = True
+    r_t_rpr = r_title._r.get_or_add_rPr()
+    r_t_sz = OxmlElement("w:sz")
+    r_t_sz.set(qn("w:val"), "36")
+    r_t_rpr.append(r_t_sz)
+    r_t_rf = r_t_rpr.get_or_add_rFonts()
+    r_t_rf.set(qn("w:eastAsia"), "方正小标宋简体")
+
+    # P2: Body clause with explicit firstLine indent & obscure font
+    p_body = src.add_paragraph()
+    p_body._p.get_or_add_pPr().get_or_add_ind().set(qn("w:firstLine"), "480")
+    r_body = p_body.add_run("1. 我方严格遵守招标文件保密规定。")
+    r_b_rpr = r_body._r.get_or_add_rPr()
+    r_b_rf = r_b_rpr.get_or_add_rFonts()
+    r_b_rf.set(qn("w:eastAsia"), "方正仿宋简体")
+    r_b_sz = OxmlElement("w:sz")
+    r_b_sz.set(qn("w:val"), "21")
+    r_b_rpr.append(r_b_sz)
+
+    # P3: Signoff line with right-shifted left indent & underline
+    p_sign = src.add_paragraph()
+    p_sign._p.get_or_add_pPr().get_or_add_ind().set(qn("w:left"), "4200")
+    r_sign = p_sign.add_run("投标人：____（盖单位章）")
+    r_sign.underline = True
+
+    # Table with compact 9pt (sz=18) & obscure font
+    tbl = src.add_table(rows=2, cols=2)
+    cell_r = tbl.cell(0, 0).paragraphs[0].add_run("序号")
+    c_rpr = cell_r._r.get_or_add_rPr()
+    c_rpr.get_or_add_rFonts().set(qn("w:eastAsia"), "方正仿宋简体")
+    c_sz = OxmlElement("w:sz")
+    c_sz.set(qn("w:val"), "18")
+    c_rpr.append(c_sz)
+
+    buf = BytesIO()
+    src.save(buf)
+    raw = buf.getvalue()
+    blocks = knowledge.Knowledge._docx_blocks(raw)
+
+    target = Document()
+    style = DocumentStyle()
+    sec_info = {"source_id": "t1", "start_block": 1, "end_block": 3, "blocks": blocks[:3]}
+    draft._copy_docx_section(
+        target,
+        {"type": "source_section", "source_id": "t1", "start_block": 1, "end_block": 3,
+         "edits": [["____", "青岛雅合科技发展有限公司"]]},
+        Document(BytesIO(raw)),
+        sec_info,
+        style=style,
+    )
+    tbl_native = {**blocks[3], "fillable_slots": []}
+    draft._copy_docx_table(
+        target,
+        {"type": "source_table", "source_id": "t1", "block": 4},
+        Document(BytesIO(raw)),
+        tbl_native,
+        style=style,
+    )
+
+    paras = target.paragraphs
+    # Centered title: keeps 36 (18pt), font normalized to 宋体, stays centered
+    t_run = paras[0].runs[0]
+    assert t_run._r.find(f"./{qn('w:rPr')}/{qn('w:sz')}").get(qn("w:val")) == "36"
+    assert t_run._r.find(f"./{qn('w:rPr')}/{qn('w:rFonts')}").get(qn("w:eastAsia")) == "宋体"
+    assert paras[0].alignment == WD_ALIGN_PARAGRAPH.CENTER
+
+    # Body paragraph: normalized to 宋体 24 (12pt) & 1.5x (360 auto), preserves firstLine=480
+    b_run = paras[1].runs[0]
+    assert b_run._r.find(f"./{qn('w:rPr')}/{qn('w:sz')}").get(qn("w:val")) == "24"
+    assert b_run._r.find(f"./{qn('w:rPr')}/{qn('w:rFonts')}").get(qn("w:eastAsia")) == "宋体"
+    b_sp = paras[1]._p.find(f"./{qn('w:pPr')}/{qn('w:spacing')}")
+    assert b_sp.get(qn("w:line")) == "360" and b_sp.get(qn("w:lineRule")) == "auto"
+    assert paras[1]._p.find(f"./{qn('w:pPr')}/{qn('w:ind')}").get(qn("w:firstLine")) == "480"
+
+    # Signoff paragraph: preserves left=4200 indent & underline while normalized to 12pt 宋体
+    assert "青岛雅合科技发展有限公司" in paras[2].text
+    assert paras[2]._p.find(f"./{qn('w:pPr')}/{qn('w:ind')}").get(qn("w:left")) == "4200"
+    assert any(r.underline for r in paras[2].runs)
+
+    # Cloned table: obscure font replaced with 宋体, compact 9pt (sz=18) preserved!
+    cloned_cell_r = target.tables[0].cell(0, 0).paragraphs[0].runs[0]._r
+    assert cloned_cell_r.find(f"./{qn('w:rPr')}/{qn('w:sz')}").get(qn("w:val")) == "18"
+    assert cloned_cell_r.find(f"./{qn('w:rPr')}/{qn('w:rFonts')}").get(qn("w:eastAsia")) == "宋体"
+    # Zero remaining obscure 方正 fonts anywhere in body or copied styles
+    full_xml = target.element.body.xml + target.styles.element.xml
+    assert "方正仿宋简体" not in full_xml
+    assert "方正小标宋简体" not in full_xml
+
+
+# ---------------------------------------------------------------------------
+# 6. H1 inline pagination + continuous Chinese dash blanks + LLM template-edit verdict
+# ---------------------------------------------------------------------------
+
+
+def test_inline_h1_business_chapter_pagination(tmp_path: Path):
+    out = tmp_path / "bid.docx"
+    chapters = [
+        ("ch10_misc", [
+            {"type": "heading", "level": 1, "text": "十、其他材料"},
+            {"type": "p", "text": "本章正文内容。"},
+            {"type": "heading", "level": 1, "text": "十一、补充说明"},
+            {"type": "p", "text": "第二章正文内容。"},
+        ]),
+    ]
+    draft._render("bid", chapters, out, "测试招标项目")
+    rendered = Document(str(out))
+    p_map = {p.text.strip(): p for p in rendered.paragraphs if p.text.strip()}
+    assert p_map["十一、补充说明"].paragraph_format.page_break_before is True
+
+
+def test_chinese_dash_blanks_and_llm_template_edit_verdict_flow(tmp_path: Path, monkeypatch):
+    # 1) Continuous Chinese dash/rule blank lines pass 0ms fast deterministic check
+    assert draft._validate_template_edit(
+        "投标人：——————（盖单位章）",
+        "投标人：青岛雅合科技发展有限公司（盖单位章）",
+    ) is True
+    assert draft._validate_template_edit(
+        "项目编号：──────",
+        "项目编号：BF-2026-001",
+    ) is True
+
+    # 2) Non-blank example cell still fails offline deterministic check
+    with pytest.raises(ValueError):
+        draft._validate_template_edit("示例：商务第2页", "营业执照（第 [[page:a_lic]] 页）")
+
+    # 3) Scoped credential file activates BOTH clean_room._resolve_api_key & template semantic audit
+    key_file = tmp_path / ".semantic-audit.key"
+    key_file.write_text("sk-synthetic-audit-only", encoding="utf-8")
+    monkeypatch.delenv("COMPANY_BID_DEEPSEEK_API_KEY", raising=False)
+    monkeypatch.setenv("DSH_BID_SEMANTIC_AUDIT_CREDENTIAL_FILE", str(key_file))
+    assert clean_room._resolve_api_key() == "sk-synthetic-audit-only"
+    assert clean_room.has_semantic_audit_credential() is True
+
+    # Build a tender DOCX with one review-index table containing an example cell & a fixed validity cell
+    src = Document()
+    src.add_paragraph("第六章 投标文件格式")
+    tbl = src.add_table(rows=3, cols=2)
+    tbl.cell(0, 0).text = "评审项"
+    tbl.cell(0, 1).text = "响应位置"
+    tbl.cell(1, 0).text = "营业执照"
+    tbl.cell(1, 1).text = "示例：商务第2页"
+    tbl.cell(2, 0).text = "投标有效期"
+    tbl.cell(2, 1).text = "120日历天"
+    buf = BytesIO()
+    src.save(buf)
+    raw = buf.getvalue()
+    blocks = knowledge.Knowledge._docx_blocks(raw)
+
+    loaded = SimpleNamespace(
+        main_tender={"format": "docx", "source_id": "t1"},
+        docx_rows={"t1": {"title": "tender.docx", "role": "tender"}},
+        docx_blocks={"t1": blocks},
+        tender_docx_bytes=lambda sid: raw,
+        docx_table_block=lambda sid, n: {**blocks[n - 1], "fillable_slots": []},
+    )
+
+    calls = {"n": 0}
+
+    def fake_audit_caller(items):
+        calls["n"] += 1
+        verdicts = []
+        for it in items:
+            if "示例" in it["before"]:
+                verdicts.append({"id": it["id"], "decision": "allow", "reason": "替换模板示范页码提示为真实跳转链接"})
+            else:
+                verdicts.append({"id": it["id"], "decision": "reject", "reason": "擅自修改招标固定的投标有效期120日历天"})
+        return verdicts, {"model": "deepseek-chat", "cost_cny": "0.0012"}
+
+    # Patch clean_room._call_deepseek_template_audit via monkeypatch on audit_template_edits
+    orig_audit = clean_room.audit_template_edits
+    monkeypatch.setattr(
+        clean_room,
+        "audit_template_edits",
+        lambda pending, *, root=None, llm_caller=None: orig_audit(pending, root=root, llm_caller=fake_audit_caller),
+    )
+
+    # Case A: Legitimate example cell replacement -> allowed & approved hash unlocks render!
+    docs_allow = {
+        "bid": [(
+            "ch_idx",
+            [
+                {"type": "heading", "level": 1, "text": "评审索引表", "anchor": "a_lic"},
+                {
+                    "type": "source_table", "source_id": "t1", "block": 2,
+                    "cell_edits": [[1, 1, "示例：商务第2页", "营业执照（第 [[page:a_lic]] 页）"]],
+                },
+            ],
+        )]
+    }
+    findings_allow: list[dict] = []
+    approved: set[str] = set()
+    guardrail._check_docx_response_tables(loaded, docs_allow, findings_allow, root=tmp_path, approved_hashes=approved)
+    assert not any(f["rule"] == "docx_source_table_invalid" for f in findings_allow)
+    assert len(approved) == 1
+    assert calls["n"] == 1
+    assert (tmp_path / "template-audit.private.json").is_file()
+
+    # Re-running with same edits hits SHA-256 cache (zero extra LLM calls)
+    findings_cached: list[dict] = []
+    approved_cached: set[str] = set()
+    guardrail._check_docx_response_tables(loaded, docs_allow, findings_cached, root=tmp_path, approved_hashes=approved_cached)
+    assert calls["n"] == 1
+    assert approved_cached == approved
+
+    # Rendering with approved_edits succeeds and writes the real cell text!
+    target_doc = Document()
+    draft._copy_docx_table(
+        target_doc, docs_allow["bid"][0][1][1], Document(BytesIO(raw)), {**blocks[1], "fillable_slots": []},
+        approved_edits=approved,
+    )
+    assert "营业执照" in target_doc.tables[0].cell(1, 1).text
+
+    # Case B: Tampering with fixed validity "120日历天" -> "90日历天" -> REJECTED with LLM reason!
+    docs_tamper = {
+        "bid": [(
+            "ch_idx",
+            [
+                {"type": "heading", "level": 1, "text": "评审索引表"},
+                {
+                    "type": "source_table", "source_id": "t1", "block": 2,
+                    "cell_edits": [[2, 1, "120日历天", "90日历天"]],
+                },
+            ],
+        )]
+    }
+    findings_tamper: list[dict] = []
+    approved_tamper: set[str] = set()
+    guardrail._check_docx_response_tables(loaded, docs_tamper, findings_tamper, root=tmp_path, approved_hashes=approved_tamper)
+    assert not approved_tamper
+    assert any(f["rule"] == "docx_source_table_invalid" and "120日历天" in f["issue"] for f in findings_tamper)
+
+    # Case C: Transport error fails CLOSED (never lets unverified edits through)
+    def broken_caller(_items):
+        raise RuntimeError("network_down")
+
+    verdicts_err, summary_err = orig_audit(
+        [{"id": "e1", "location": "cell", "before": "示例：商务第2页", "after": "改后"}],
+        root=tmp_path / "err",
+        llm_caller=broken_caller,
+    )
+    assert summary_err["status"] == "error_fail_closed"
+    assert verdicts_err["e1"]["decision"] == "reject"
+
