@@ -347,6 +347,7 @@ def freeze_inputs(ctx, data, work, guard, *, backend=None, credential=None, on_p
     overrides = certify_overrides(ctx, tender, guard)
     recoveries = certify_recoveries(ctx, tender, guard, overrides=overrides)
     scans, unread_ocr_pages, readings = [], [], []
+    verified_pdf_cache: dict[str, dict] = {}
     tender_pdf_count = sum(1 for row in tender if row.get("role") == "tender")
     tender_docx_count = sum(1 for row in docx if row.get("role") == "tender")
     for row in tender:
@@ -356,7 +357,8 @@ def freeze_inputs(ctx, data, work, guard, *, backend=None, credential=None, on_p
         per_file_is_main = row is main and tender_pdf_count == 1 and tender_docx_count == 0
         records, unread, reading = read_tender_pdf(ctx, row, work, backend, guard, credential=credential,
                                                   is_main=per_file_is_main, overrides=overrides, recoveries=recoveries,
-                                                  on_progress=partial(report_progress, source=row) if on_progress else None)
+                                                  on_progress=partial(report_progress, source=row) if on_progress else None,
+                                                  verified_cache_sink=verified_pdf_cache)
         scans.extend(records)
         unread_ocr_pages.extend(unread)
         readings.append(reading)
@@ -616,6 +618,10 @@ def freeze_inputs(ctx, data, work, guard, *, backend=None, credential=None, on_p
         manifest["excluded_tender_files"] = excluded_tender_files
     if writing_habits := data.get("platform_writing_habits"):
         manifest["writing_habits"] = write_json_binding(work, "writing-habits.private.json", list(writing_habits))
+    active_pdf_ids = {row["source_id"] for row in tender}
+    filtered_pdf_cache = {sid: entry for sid, entry in verified_pdf_cache.items() if sid in active_pdf_ids}
+    if filtered_pdf_cache:
+        write_json_binding(work, "tender-pdf-verified.private.json", filtered_pdf_cache)
     raw_expired = data.get("platform_expired_certificates")
     if raw_expired is None:
         raw_expired = data.get("platform_expired_credentials")

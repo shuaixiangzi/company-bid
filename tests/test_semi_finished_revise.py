@@ -609,7 +609,7 @@ def test_prepare_ai_continuation_workspace_and_scope_aware_sdk_ceilings(tmp_path
     assert "技术条款点对点应答表" in prompt_text
     assert "一、商务响应" in prompt_text
 
-    assert runner._sdk_time_limit_seconds("business_only") == 900
+    assert runner._sdk_time_limit_seconds("business_only") == 1500
     assert runner._sdk_time_limit_seconds("business_plus_tech_l1") == 1800
     assert runner._sdk_cost_ceiling_usd("business_only") == Decimal("1.00")
     assert runner._sdk_cost_ceiling_usd("business_plus_tech_l1") == Decimal("2.00")

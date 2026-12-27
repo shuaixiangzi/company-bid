@@ -983,3 +983,179 @@ def test_run_detail_prioritizes_zero_cost_republish_for_timeout_failure():
     assert "isTimeoutDraftRecovery" in view
     assert view.count("先零费用重发草稿（不重跑模型）") >= 3
     assert view.count("失败可续写") >= 2
+
+
+def test_hard_timeout_after_strict_publish_adopts_existing_strict_release(tmp_path, monkeypatch):
+    store = LocalStore(tmp_path)
+    ctx = SimpleNamespace(
+        executor=SimpleNamespace(store=store),
+        execution_config={
+            "platform_model_backend": "deepseek",
+            "semi_finished_sdk": {"synthetic": True},
+            "platform_budget": {"max_model_calls": 10, "max_estimated_usd": "2.00",
+                                "max_execution_seconds": 300},
+        },
+        run_id="1" * 32,
+        attempt_id="2" * 32,
+        store_bytes=lambda name, blob, media: {"name": name, "sha256": sha256(blob).hexdigest()},
+    )
+    manifest_sha = "f" * 64
+    manifest_file = tmp_path / "manifest.json"
+    manifest_file.write_text(json.dumps({"unread_supplements": []}), encoding="utf-8")
+    ocr = dict.fromkeys((
+        "ocr_calls", "ocr_cache_hits", "simulated_ocr_calls", "simulated_ocr_cache_hits",
+        "native_text_pages", "pua_symbol_pages", "pua_symbol_count", "blank_pages",
+        "unread_native_pages", "ocr_read_pages", "ocr_unread_pages", "project_pages_total",
+        "project_ocr_total", "tender_docx_blocks_total", "tender_xlsx_sheets_total",
+    ), 0)
+    preview = runner._harness_module("preview")
+    monkeypatch.setattr(runner, "_verify_sdk_configuration", lambda _ctx: {"synthetic": True})
+    monkeypatch.setattr(runner, "_credential", lambda: "synthetic-only")
+    monkeypatch.setattr(runner, "_environment", lambda _harness: {})
+    monkeypatch.setattr(runner, "package_index_class", lambda: None)
+    monkeypatch.setattr(preview, "preflight_wps", lambda: None)
+    monkeypatch.setattr(runner, "freeze_inputs", lambda *_args, **_kwargs: (
+        {"path": str(manifest_file), "sha256": manifest_sha}, "测试项目", ocr))
+    monkeypatch.setattr(runner, "ocr_run_reserve", lambda _ctx: Decimal(0))
+
+    version = "a" * 64
+    review_id = "b" * 64
+
+    def fake_sdk(_ctx, work, _manifest, output, *_args, **_kwargs):
+        _chapters_db(output, include_issues=True)
+        rel_dir = output / "releases" / version
+        rel_dir.mkdir(parents=True, exist_ok=True)
+        bid_bytes, issues_bytes = b"strict-bid-docx", b"strict-issues-docx"
+        (rel_dir / "投标文件.docx").write_bytes(bid_bytes)
+        (rel_dir / "待办与风险清单.docx").write_bytes(issues_bytes)
+        binding = {"manifest_sha256": manifest_sha, "project_title": "测试项目"}
+        (rel_dir / "receipt.json").write_text(json.dumps({
+            "version": version,
+            "claim_review_id": review_id,
+            "binding": binding,
+            "files": {
+                "投标文件.docx": sha256(bid_bytes).hexdigest(),
+                "待办与风险清单.docx": sha256(issues_bytes).hexdigest(),
+            },
+        }), encoding="utf-8")
+        cr_dir = output / "claim-receipts"
+        cr_dir.mkdir(parents=True, exist_ok=True)
+        (cr_dir / f"{review_id}.json").write_text(json.dumps({
+            "binding": binding,
+            "review": {"passed": True, "findings": []},
+        }), encoding="utf-8")
+        (output / "tool-events.private.jsonl").write_text(
+            json.dumps({"tool": "draft_write", "ok": True}) + "\n"
+            + json.dumps({"tool": "draft_publish", "ok": True, "publish_outcome": {"kind": "passed"}}) + "\n"
+            + json.dumps({"tool": "draft_preview", "ok": True}) + "\n",
+            encoding="utf-8",
+        )
+        (work / "settlement-conservative.private.json").write_text(json.dumps({
+            "status": "run_ceiling_retained",
+            "recorded_reservation_count": 5,
+            "recorded_reservation_total_usd": 0.42,
+        }), encoding="utf-8")
+        raise ProviderFailure("SEMI_FINISHED_TIME_LIMIT")
+
+    release_calls = []
+
+    def fake_official_release(_output, _manifest_sha, **kwargs):
+        release_calls.append(kwargs)
+        return version, {"bid_docx": b"strict-bid-docx", "issues_docx": b"strict-issues-docx"}, {
+            "status": "refreshed", "source_sha256": "d" * 64, "delivered_sha256": "d" * 64,
+        }
+
+    monkeypatch.setattr(runner, "_sdk_runner", fake_sdk)
+    monkeypatch.setattr(runner, "_official_release", fake_official_release)
+    monkeypatch.setattr(runner, "_release_guardrail_meta", lambda *_args, **_kwargs: ("passed", None))
+    monkeypatch.setattr(runner, "priority_counts", lambda _blob: {"P0": 0, "P1": 0, "P2": 0, "P3": 0})
+
+    result = runner.run_semi_finished(ctx, {})
+    summary = result["semi_finished_summary"]
+    assert summary["version"] == version
+    assert summary["published_via"] == "strict"
+    assert summary["provider_calls"] == 5
+    assert summary["estimated_cost_usd"] == pytest.approx(0.42)
+    assert release_calls == [{
+        "backend": "deepseek", "host_published_version": version,
+        "allow_degraded": False, "wps_available": True, "wps_degraded_reason": None,
+        "allow_wps_degraded": False,
+    }]
+
+
+def test_knowledge_uses_sha_bound_verified_pdf_cache_and_rejects_mismatch(tmp_path, monkeypatch):
+    import sys
+    from reportlab.pdfgen import canvas as rl_canvas
+
+    harness = Path(__file__).resolve().parents[1] / "experiments" / "deepseek_harness"
+    if str(harness) not in sys.path:
+        sys.path.insert(0, str(harness))
+    import knowledge
+
+    pdf_path = tmp_path / "tender.pdf"
+    c = rl_canvas.Canvas(str(pdf_path))
+    c.drawString(50, 750, "Tender Page One Content 12345")
+    c.showPage()
+    c.save()
+    pdf_sha = sha256(pdf_path.read_bytes()).hexdigest()
+    facts_file = tmp_path / "facts.json"
+    facts_file.write_text("[]", encoding="utf-8")
+    ocr_file = tmp_path / "ocr.json"
+    ocr_file.write_text("[]", encoding="utf-8")
+    manifest = {
+        "schema_version": 1,
+        "main_tender": {"format": "pdf", "source_id": "t1"},
+        "pdf": {
+            "source_id": "t1", "title": "tender.pdf", "path": str(pdf_path),
+            "sha256": pdf_sha, "role": "tender", "pdf_reading_policy": "tender-pdf-reading.v2",
+        },
+        "pdfs": [], "docx": [], "xlsx": [], "groups": [], "evidence": [],
+        "facts": {"path": str(facts_file), "sha256": sha256(facts_file.read_bytes()).hexdigest()},
+        "ocr": {"path": str(ocr_file), "sha256": sha256(ocr_file.read_bytes()).hexdigest()},
+    }
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    empty_digest = sha256(b"[]").hexdigest()
+    cache_path = tmp_path / "tender-pdf-verified.private.json"
+    cache_path.write_text(json.dumps({
+        "t1": {
+            "source_sha256": pdf_sha,
+            "role": "tender",
+            "reading_version": "tender-pdf-reading.v2",
+            "ocr_entries_sha256": empty_digest,
+            "unread_entries_sha256": empty_digest,
+            "ordinary_texts": ["Tender Page One Content 12345"],
+            "symbol_counts": {},
+        }
+    }), encoding="utf-8")
+
+    verify_calls = []
+    real_verify = knowledge.verify_tender_pdf
+
+    def spy_verify(*args, **kwargs):
+        verify_calls.append(1)
+        return real_verify(*args, **kwargs)
+
+    monkeypatch.setattr(knowledge, "verify_tender_pdf", spy_verify)
+
+    # 1. Valid SHA-bound cache skips redundant verify_tender_pdf completely
+    loaded = knowledge.Knowledge(str(manifest_path))
+    assert verify_calls == []
+    assert "Tender Page One Content" in loaded.pdf_texts["t1"][0]
+
+    # 2. Tampered source_sha256 in cache immediately falls back to full verify_tender_pdf
+    cache_path.write_text(json.dumps({
+        "t1": {
+            "source_sha256": "0" * 64,
+            "role": "tender",
+            "reading_version": "tender-pdf-reading.v2",
+            "ocr_entries_sha256": empty_digest,
+            "unread_entries_sha256": empty_digest,
+            "ordinary_texts": ["FAKE"],
+            "symbol_counts": {},
+        }
+    }), encoding="utf-8")
+    loaded2 = knowledge.Knowledge(str(manifest_path))
+    assert len(verify_calls) == 1
+    assert "Tender Page One Content" in loaded2.pdf_texts["t1"][0]

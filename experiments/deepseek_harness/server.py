@@ -69,6 +69,7 @@ def run(manifest, output, mode="semi-finished", write_scope="business_only"):
     import knowledge
     tools = {spec["name"]:(module,spec) for module in (knowledge,draft,preview) for spec in module.tool_specs()}
     passed_publishes = 0
+    call_seq = 0
     for line in sys.stdin.buffer:
         request={}
         try:
@@ -133,10 +134,18 @@ def run(manifest, output, mode="semi-finished", write_scope="business_only"):
                 canonical_digest = hashlib.sha256(json.dumps(raw_result, ensure_ascii=False).encode()).hexdigest()
                 wire_digest = (canonical_digest if result is raw_result
                                else hashlib.sha256(json.dumps(result, ensure_ascii=False).encode()).hexdigest())
-                audit={"time":time.time(),"id":request["id"],"tool":name,"arguments":args,
+                call_seq += 1
+                image_bytes = sum(
+                    len(x.get("data", "")) for x in raw_result["content"] if x.get("type") == "image"
+                )
+                audit={"time":time.time(),"call_seq":call_seq,"id":request["id"],"tool":name,"arguments":args,
                        "ok":not result["isError"],"seconds":round(time.monotonic()-start,3),
                        "result_chars":[len(x.get("text",x.get("data",""))) for x in raw_result["content"]],
                        "result_sha256":canonical_digest}
+                if image_bytes:
+                    audit["image_b64_bytes"] = image_bytes
+                if result["isError"] and raw_result["content"]:
+                    audit["error"] = str(raw_result["content"][0].get("text") or "")[:240]
                 if wire_digest != canonical_digest:
                     audit["wire_result_sha256"] = wire_digest
                 if publish_outcome is not None:

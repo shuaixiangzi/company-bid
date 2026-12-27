@@ -350,7 +350,14 @@ def _source_cell_edits(block):
     return cleaned
 
 
-_PLACEHOLDER_CHARS = set("_＿﹍﹏*＊")
+_PLACEHOLDER_CHARS = set("_＿﹍﹏*＊…")
+_PLACEHOLDER_SUFFIX_RE = re.compile(
+    r"(?<=[_＿﹍﹏*＊]{2})(?:项目|工程|名称|公司|单位|姓名|学校|专业)"
+)
+_BARE_FIELD_END_RE = re.compile(
+    r"(?:^|[：:\s\u3000\n])(?:资质等级|执业资格|技术职称|职称等级|专业等级|学历学位|工作年限|"
+    r"项目名称|单位名称|公司名称|姓名|职务|岗位|职称|专业|学历|学位|年龄|性别|等级|编号|证号|日期|地址|电话|传真|邮编)\Z"
+)
 _CHECKBOX_CHARS = set("□☐☑☒✓✔√■▣◉○●")
 _SOFT_PUNCT = set("，。；;、,.")
 _UNIT_TOKENS = frozenset({
@@ -420,6 +427,9 @@ def _editable_mask(text):
         if match.group(0) in _SLOT_ROLE_NOUNS:
             for idx in range(match.start(), match.end()):
                 mask[idx] = True
+    for match in _PLACEHOLDER_SUFFIX_RE.finditer(text):
+        for idx in range(match.start(), match.end()):
+            mask[idx] = True
     return mask
 
 
@@ -532,9 +542,13 @@ def _insertion_allowed(text, mask, pos, inserted):
         if all(char.isspace() for char in adjacent):
             if not inserted.strip() or "\n" in inserted or "\r" in inserted:
                 return False
-            return _spaced_slot_allowed(text, pos, pos, None)
+            return _spaced_slot_allowed(text, pos, pos, mask)
         return True
-    if pos > 0 and text[pos - 1] in "：:" and (pos == len(text) or text[pos] == "\n"):
+    if pos > 0 and text[pos - 1] in "：:" and (pos == len(text) or text[pos] not in _DIGITS):
+        return True
+    if ((pos == len(text) or text[pos] == "\n")
+            and inserted.lstrip().startswith(("：", ":"))
+            and _BARE_FIELD_END_RE.search(text[:pos])):
         return True
     return False
 
@@ -587,6 +601,12 @@ def _validate_template_edit(before, after):
     if before == after:
         return True
     mask = _editable_mask(before)
+    if (_is_todo_only_text(after)
+            and len(before.strip()) <= 48
+            and not any(ch in _DIGITS for ch in before)
+            and any(mask)
+            and (re.search(r"[ \t\u3000\u00a0_＿﹍﹏*＊…]{2,}", before) or _PAREN_RE.search(before))):
+        return True
     for tag, i1, i2, j1, j2 in _template_diff_opcodes(before, after):
         removed = before[i1:i2]
         inserted = after[j1:j2]
@@ -2306,7 +2326,7 @@ def _prepared_docx_section(block, original, section_info, *, document=None):
     break_only_blocks = set()
     for entry in entries:
         src_p = original.element.body[entry["body_index"]]
-        if src_p.tag != qn("w:p") or _has_unsupported_rel(src_p, original):
+        if src_p.tag != qn("w:p"):
             raise ValueError("该 DOCX 原段含外部部件或非段落元素，无法通过 source_section 安全克隆")
         p_copy = deepcopy(src_p)
         has_page_br = bool(p_copy.xpath(".//w:br[@w:type='page']"))
@@ -2318,6 +2338,10 @@ def _prepared_docx_section(block, original, section_info, *, document=None):
             for tag in (qn("w:pageBreakBefore"), qn("w:sectPr")):
                 for node in list(p_pr.findall(tag)):
                     p_pr.remove(node)
+        # Validate relationships AFTER stripping w:sectPr so section-break header/footer references
+        # (which are never copied into the target bid) do not falsely block cloning.
+        if _has_unsupported_rel(p_copy, original):
+            raise ValueError("该 DOCX 原段含外部部件或非段落元素，无法通过 source_section 安全克隆")
         if has_page_br and not Paragraph(p_copy, original).text.strip() and not p_copy.xpath(".//w:drawing | .//w:object | .//w:pict"):
             break_only_blocks.add(entry["block"])
         wrapper.append(p_copy)

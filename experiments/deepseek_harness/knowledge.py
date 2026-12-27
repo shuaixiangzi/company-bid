@@ -554,6 +554,16 @@ class Knowledge:
         try:
             path = Path(manifest_path)
             manifest = json.loads(path.read_text("utf-8-sig"))
+            self._manifest_dir = path.parent
+            self._pdf_verified_cache = {}
+            vc_path = self._manifest_dir / "tender-pdf-verified.private.json"
+            if vc_path.is_file():
+                try:
+                    raw_vc = json.loads(vc_path.read_text("utf-8"))
+                    if isinstance(raw_vc, dict):
+                        self._pdf_verified_cache = raw_vc
+                except (OSError, ValueError):
+                    self._pdf_verified_cache = {}
             self.ocr_root = path.parent / "company-ocr-runtime"
             self.rendered_evidence_root = path.parent / "rendered-evidence-runtime"
             self._verified_pdf_cache: set[tuple[str, str]] = set()
@@ -671,10 +681,42 @@ class Knowledge:
 
     def _read_pdf(self, source_id, data):
         transcripts = self.tender_ocr[source_id]
+        unread_pages = getattr(self, "unread_ocr_pages", {}).get(source_id) or {}
         symbol_counts = self.pdf_symbol_counts[source_id]
-        native = verify_tender_pdf(self.pdf_rows[source_id], data, transcripts,
-                                   unread_pages=getattr(self, "unread_ocr_pages", {}).get(source_id),
-                                   symbol_counts=symbol_counts)
+        pdf_row = self.pdf_rows[source_id]
+        native = None
+        cached = self._pdf_verified_cache.get(source_id)
+        if isinstance(cached, dict):
+            ocr_digest = hashlib.sha256(
+                json.dumps(
+                    sorted([p, r["rendered_png_sha256"], int(r.get("rotate_cw", 0))] for p, r in transcripts.items()),
+                    ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+                ).encode("utf-8")
+            ).hexdigest()
+            unread_digest = hashlib.sha256(
+                json.dumps(
+                    sorted([p, r["rendered_png_sha256"]] for p, r in unread_pages.items()),
+                    ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+                ).encode("utf-8")
+            ).hexdigest()
+            scan_pages = transcripts.keys() | unread_pages.keys()
+            ordinary = cached.get("ordinary_texts")
+            if (cached.get("source_sha256") == pdf_row["sha256"]
+                    and cached.get("role") == pdf_row.get("role", "tender")
+                    and cached.get("reading_version") == _pdf_reading_policy(pdf_row)
+                    and cached.get("ocr_entries_sha256") == ocr_digest
+                    and cached.get("unread_entries_sha256") == unread_digest
+                    and isinstance(ordinary, list)
+                    and all(isinstance(t, str) for t in ordinary)
+                    and (not scan_pages or (1 <= min(scan_pages) and max(scan_pages) <= len(ordinary)))):
+                native = ordinary
+                for k, v in (cached.get("symbol_counts") or {}).items():
+                    if str(k).isdigit() and type(v) is int and v > 0:
+                        symbol_counts[int(k)] = v
+        if native is None:
+            native = verify_tender_pdf(pdf_row, data, transcripts,
+                                       unread_pages=unread_pages,
+                                       symbol_counts=symbol_counts)
         with pdfplumber.open(io.BytesIO(data)) as document:
             if len(document.pages) != len(native):
                 raise EvidenceError("冻结采购 PDF 的物理页计数不一致。")

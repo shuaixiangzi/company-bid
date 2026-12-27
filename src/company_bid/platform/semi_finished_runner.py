@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import contextmanager
 from decimal import Decimal
 from hashlib import file_digest, sha256
 from importlib import import_module
@@ -41,7 +42,8 @@ _DOCUMENTS = {"bid_docx": ("bid.docx", "投标文件.docx"), "issues_docx": ("is
 _SCHEMA = "bid.semi-finished-release.v1"
 _OFFICIAL_SDK = "0.2.2-rc.5"
 _KEY_ENV = "COMPANY_BID_DEEPSEEK_API_KEY"
-_SDK_MAX_SECONDS = 900
+_SDK_MAX_SECONDS = 1500
+_OFFLINE_MAX_SECONDS = 900
 _SDK_TECH_L1_MAX_SECONDS = 1800
 SDK_MAX_ESTIMATED_USD = Decimal("1.00")
 SDK_TECH_L1_MAX_ESTIMATED_USD = Decimal("2.00")
@@ -1033,14 +1035,172 @@ def _draft_ready_for_timeout_publish(output: Path) -> bool:
     return int(counts.get("bid", 0)) > 0 and int(counts.get("issues", 0)) > 0
 
 
+@contextmanager
+def _phase_span(ctx, name: str, metadata: dict | None = None):
+    """Emit a genuine child OTel span when running under a real Executor context."""
+    observer = getattr(ctx, "_observer", None)
+    if observer is None or not hasattr(observer, "span"):
+        yield
+        return
+    base = ctx._metadata() if callable(getattr(ctx, "_metadata", None)) else {}
+    with observer.span(name, {**base, **(metadata or {})}):
+        yield
+
+
+def _verified_strict_release_for_current_draft(output: Path, manifest_sha256: str | None) -> str | None:
+    """Return the version hash if the current draft ALREADY passed strict draft_publish with no later edits."""
+    if not manifest_sha256 or _draft_needs_host_publish(output) is not None:
+        return None
+    releases_dir = output / "releases"
+    if not releases_dir.is_dir():
+        return None
+    candidates = sorted(
+        (p for p in releases_dir.iterdir() if p.is_dir() and _RELEASE.fullmatch(p.name) and (p / "receipt.json").is_file()),
+        key=lambda p: (p / "receipt.json").stat().st_mtime,
+        reverse=True,
+    )
+    for rel_dir in candidates:
+        version = rel_dir.name
+        try:
+            receipt = _json(rel_dir / "receipt.json")
+            if receipt.get("version") != version:
+                continue
+            if receipt.get("guardrail_mode") == "degraded_with_warnings":
+                continue
+            binding = receipt.get("binding") or {}
+            if binding.get("manifest_sha256") != manifest_sha256:
+                continue
+            review_id = receipt.get("claim_review_id")
+            if not isinstance(review_id, str) or not _RELEASE.fullmatch(review_id):
+                continue
+            review_path = output / "claim-receipts" / f"{review_id}.json"
+            if not review_path.is_file():
+                continue
+            recorded = _json(review_path)
+            if recorded.get("binding") != binding or not (recorded.get("review") or {}).get("passed"):
+                continue
+            files = receipt.get("files") or {}
+            files_ok = True
+            for _, filename in _DOCUMENTS.values():
+                fpath = rel_dir / filename
+                if not fpath.is_file():
+                    files_ok = False
+                    break
+                with fpath.open("rb") as fh:
+                    if file_digest(fh, "sha256").hexdigest() != files.get(filename):
+                        files_ok = False
+                        break
+            if not files_ok:
+                continue
+            return version
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return None
+
+
+def _capture_timeout_diagnostics(ctx, work: Path, output: Path, manifest_sha256: str | None, *, adopted_version: str | None) -> None:
+    """Record structured timeout diagnostics so post-mortems never lose stop context."""
+    capture = getattr(ctx, "capture", None)
+    if not callable(capture):
+        return
+    last_tool = None
+    tool_count = 0
+    ev_path = output / "tool-events.private.jsonl"
+    if ev_path.is_file():
+        try:
+            lines = [ln for ln in ev_path.read_text("utf-8", errors="ignore").splitlines() if ln.strip()]
+            tool_count = len(lines)
+            if lines:
+                last_ev = json.loads(lines[-1])
+                last_tool = {
+                    "tool": last_ev.get("tool"),
+                    "ok": last_ev.get("ok"),
+                    "seconds": last_ev.get("seconds"),
+                    "publish_outcome": last_ev.get("publish_outcome"),
+                }
+        except (OSError, ValueError, TypeError):
+            pass
+    settlement = None
+    sf = work / "settlement.private.json"
+    if sf.is_file():
+        try:
+            sobj = _json(sf)
+            settlement = {
+                "budget_stop_reason": sobj.get("budget_stop_reason"),
+                "in_flight_calls": sobj.get("in_flight_calls"),
+                "provider_calls": sobj.get("provider_calls"),
+                "reconciled": sobj.get("reconciled"),
+            }
+        except (OSError, ValueError, TypeError):
+            pass
+    try:
+        capture("semi-finished-timeout-diagnostics", {
+            "tool_calls_recorded": tool_count,
+            "last_tool": last_tool,
+            "needs_host_publish": _draft_needs_host_publish(output),
+            "existing_strict_release": adopted_version or _verified_strict_release_for_current_draft(output, manifest_sha256),
+            "adopted_existing_strict_release": adopted_version is not None,
+            "settlement": settlement,
+            "conservative_settlement_exists": (work / "settlement-conservative.private.json").is_file(),
+        }, partial=True)
+    except Exception:
+        pass
+
+
+def _conservative_timeout_money(work: Path, cost_ceiling: Decimal) -> dict:
+    """Return exact settled money if readable and valid, else conservative reservation upper bound."""
+    sf = work / "settlement.private.json"
+    if sf.is_file():
+        try:
+            sobj = _json(sf)
+            calls = int(sobj.get("provider_calls", 0))
+            known = int(sobj.get("known_usage_calls", 0))
+            unknown = int(sobj.get("unknown_usage_calls", 0))
+            est = Decimal(str(sobj.get("estimated_cost_usd", 0)))
+            k_usd = Decimal(str(sobj.get("known_usage_cost_estimate_usd", 0)))
+            u_usd = Decimal(str(sobj.get("unknown_reserved_usd", 0)))
+            if (calls > 0 and known + unknown == calls
+                    and abs(k_usd + u_usd - est) <= _ROLES_MONEY_TOLERANCE
+                    and (known > 0 or k_usd == 0) and (unknown > 0 or u_usd == 0)):
+                return sobj
+        except (OSError, ValueError, KeyError, TypeError, ArithmeticError):
+            pass
+    calls = 1
+    est_usd = cost_ceiling
+    cons_path = work / "settlement-conservative.private.json"
+    if cons_path.is_file():
+        try:
+            cons = _json(cons_path)
+            rec_calls = int(cons.get("recorded_reservation_count", 0))
+            if rec_calls > 0:
+                calls = rec_calls
+            rec_total = Decimal(str(cons.get("recorded_reservation_total_usd", cost_ceiling)))
+            if rec_total.is_finite() and rec_total > 0:
+                est_usd = min(cost_ceiling, rec_total)
+        except (OSError, ValueError, KeyError, TypeError, ArithmeticError):
+            pass
+    return {
+        "provider_calls": calls,
+        "known_usage_calls": 0,
+        "unknown_usage_calls": calls,
+        "estimated_cost_usd": float(est_usd),
+        "known_usage_cost_estimate_usd": 0.0,
+        "unknown_reserved_usd": float(est_usd),
+    }
+
+
 def _try_strict_timeout_publish(
     ctx, harness: Path, manifest_path: str | None, output: Path, title: str,
     env: dict, work: Path, guard, deadline: float, *, wps_available: bool,
-    write_scope: str | None = None,
+    write_scope: str | None = None, manifest_sha256: str | None = None,
 ) -> dict | None:
-    """Publish at most once, strictly, after a verified wall_clock settlement."""
+    """Publish at most once, strictly, after a verified wall_clock settlement (reusing an already-passed strict release)."""
     if not wps_available or not manifest_path or not _draft_ready_for_timeout_publish(output):
         return None
+    if manifest_sha256:
+        existing = _verified_strict_release_for_current_draft(output, manifest_sha256)
+        if existing:
+            return {"version": existing, "guardrail_mode": "strict", "reused_existing_release": True}
     published = _try_host_publish(
         ctx, harness, manifest_path, output, title, env, work, guard, deadline,
         allow_degraded=False, write_scope=write_scope,
@@ -1331,12 +1491,26 @@ def _run_revise(ctx, data, revise_cfg: dict, backend: str, harness: Path, store,
         except _TimeLimitDraftSettled as exc:
             fallback = _try_strict_timeout_publish(
                 ctx, harness, manifest["path"], output, title, env, work, guard, deadline,
-                wps_available=wps_available, write_scope=write_scope,
+                wps_available=wps_available, write_scope=write_scope, manifest_sha256=manifest.get("sha256"),
             )
+            _capture_timeout_diagnostics(ctx, work, output, manifest.get("sha256"),
+                                         adopted_version=(fallback or {}).get("version"))
             if not fallback or not fallback.get("version"):
                 raise ProviderFailure("SEMI_FINISHED_TIME_LIMIT") from None
             money = exc.summary
             host_published_version = fallback["version"]
+            timeout_strict_publish = True
+        except ProviderFailure as exc:
+            if getattr(exc, "code", None) != "SEMI_FINISHED_TIME_LIMIT":
+                raise
+            existing = (_verified_strict_release_for_current_draft(output, manifest.get("sha256"))
+                        if wps_available else None)
+            _capture_timeout_diagnostics(ctx, work, output, manifest.get("sha256"), adopted_version=existing)
+            if not existing:
+                raise
+            cost_ceiling = min(_sdk_cost_ceiling_usd(write_scope), budget.max_estimated_usd)
+            money = _conservative_timeout_money(work, cost_ceiling)
+            host_published_version = existing
             timeout_strict_publish = True
 
         if host_published_version is None:
@@ -1516,12 +1690,26 @@ def _run_continue(ctx, data, continue_cfg: dict, backend: str, harness: Path, st
         except _TimeLimitDraftSettled as exc:
             fallback = _try_strict_timeout_publish(
                 ctx, harness, str(child_manifest), output, title, env, work, guard, deadline,
-                wps_available=wps_available, write_scope=write_scope,
+                wps_available=wps_available, write_scope=write_scope, manifest_sha256=manifest_sha,
             )
+            _capture_timeout_diagnostics(ctx, work, output, manifest_sha,
+                                         adopted_version=(fallback or {}).get("version"))
             if not fallback or not fallback.get("version"):
                 raise ProviderFailure("SEMI_FINISHED_TIME_LIMIT") from None
             money = exc.summary
             host_published_version = fallback["version"]
+            timeout_strict_publish = True
+        except ProviderFailure as exc:
+            if getattr(exc, "code", None) != "SEMI_FINISHED_TIME_LIMIT":
+                raise
+            existing = (_verified_strict_release_for_current_draft(output, manifest_sha)
+                        if wps_available else None)
+            _capture_timeout_diagnostics(ctx, work, output, manifest_sha, adopted_version=existing)
+            if not existing:
+                raise
+            cost_ceiling = min(_sdk_cost_ceiling_usd(write_scope), budget.max_estimated_usd)
+            money = _conservative_timeout_money(work, cost_ceiling)
+            host_published_version = existing
             timeout_strict_publish = True
 
         if host_published_version is None:
@@ -1614,7 +1802,7 @@ def run_semi_finished(ctx, data) -> dict:
     quota = getattr(store, "quota", None)
     execution_seconds = budget.max_execution_seconds
     if backend == "offline":
-        execution_seconds = min(_SDK_MAX_SECONDS, execution_seconds)
+        execution_seconds = min(_OFFLINE_MAX_SECONDS, execution_seconds)
     elif quota is not None:
         execution_seconds = min(execution_seconds, quota.db.remaining_execution(quota.claim))
     deadline = started + execution_seconds
@@ -1643,9 +1831,10 @@ def run_semi_finished(ctx, data) -> dict:
         _verify_sdk_configuration(ctx)
         credential = _credential()
         preview = _harness_module("preview")
-        wps_available, wps_degraded_reason = _probe_wps_availability(
-            preview, store.root, ctx.run_id, context_label="制作"
-        )
+        with _phase_span(ctx, "semi_finished.wps_preflight"):
+            wps_available, wps_degraded_reason = _probe_wps_availability(
+                preview, store.root, ctx.run_id, context_label="制作"
+            )
         guard()
     # Make the identical namespace available in an editable checkout as well
     # as in an installed wheel, without having to import draft.py in the Worker.
@@ -1687,8 +1876,9 @@ def run_semi_finished(ctx, data) -> dict:
         detail="正在核对招标文件与公司资料…",
     )
     try:
-        manifest, title, ocr = freeze_inputs(ctx, data, work, guard, backend=backend, credential=_ocr_credential,
-                                             on_progress=_on_ocr_progress)
+        with _phase_span(ctx, "semi_finished.freeze_inputs", {"backend": backend}):
+            manifest, title, ocr = freeze_inputs(ctx, data, work, guard, backend=backend, credential=_ocr_credential,
+                                                 on_progress=_on_ocr_progress)
         ocr_reserved = ocr_run_reserve(ctx) if backend == "deepseek" else Decimal(0)
 
         roles_accounting = _tender_file_roles_accounting(ocr.get("tender_file_roles_usage"))
@@ -1728,9 +1918,10 @@ def run_semi_finished(ctx, data) -> dict:
                 guard(sdk_deadline)
 
             try:
-                money = _sdk_runner(ctx, work, manifest, output, harness, env, budget, sdk_guard, sdk_deadline,
-                                    credential=credential, ocr_reserved=ocr_reserved,
-                                    wps_available=wps_available, wps_degraded_reason=wps_degraded_reason)
+                with _phase_span(ctx, "semi_finished.sdk_runner", {"write_scope": write_scope}):
+                    money = _sdk_runner(ctx, work, manifest, output, harness, env, budget, sdk_guard, sdk_deadline,
+                                        credential=credential, ocr_reserved=ocr_reserved,
+                                        wps_available=wps_available, wps_degraded_reason=wps_degraded_reason)
             except _PublishLimitSettled as exc:
                 write_milestone(
                     store.root, ctx.run_id, stage=4, work_id=work_id, phase="publishing",
@@ -1770,12 +1961,26 @@ def run_semi_finished(ctx, data) -> dict:
             except _TimeLimitDraftSettled as exc:
                 fallback = _try_strict_timeout_publish(
                     ctx, harness, manifest.get("path"), output, title, env, work, guard, deadline,
-                    wps_available=wps_available, write_scope=write_scope,
+                    wps_available=wps_available, write_scope=write_scope, manifest_sha256=manifest.get("sha256"),
                 )
+                _capture_timeout_diagnostics(ctx, work, output, manifest.get("sha256"),
+                                             adopted_version=(fallback or {}).get("version"))
                 if not fallback or not fallback.get("version"):
                     raise ProviderFailure("SEMI_FINISHED_TIME_LIMIT") from None
                 money = exc.summary
                 host_published_version = fallback["version"]
+                timeout_strict_publish = True
+            except ProviderFailure as exc:
+                if getattr(exc, "code", None) != "SEMI_FINISHED_TIME_LIMIT":
+                    raise
+                existing = (_verified_strict_release_for_current_draft(output, manifest.get("sha256"))
+                            if wps_available else None)
+                _capture_timeout_diagnostics(ctx, work, output, manifest.get("sha256"), adopted_version=existing)
+                if not existing:
+                    raise
+                cost_ceiling = min(_sdk_cost_ceiling_usd(write_scope), budget.max_estimated_usd - ocr_reserved)
+                money = _conservative_timeout_money(work, cost_ceiling)
+                host_published_version = existing
                 timeout_strict_publish = True
             if host_published_version is None:
                 rescued_ver, rescued_mode = _rescue_unpublished_draft(
@@ -1818,7 +2023,8 @@ def run_semi_finished(ctx, data) -> dict:
             }
             if timeout_strict_publish:
                 release_options["allow_wps_degraded"] = False
-            version, docs, delivery = _official_release(output, manifest["sha256"], **release_options)
+            with _phase_span(ctx, "semi_finished.official_release", {"published_via": published_via}):
+                version, docs, delivery = _official_release(output, manifest["sha256"], **release_options)
         guardrail_status, guardrail_warnings = _release_guardrail_meta(output, version)
     except RefreshFailure as exc:
         write_milestone(store.root, ctx.run_id, stage=5, work_id=work_id, phase="failed",

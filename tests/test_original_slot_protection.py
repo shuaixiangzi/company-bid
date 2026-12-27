@@ -267,3 +267,42 @@ def test_validate_template_edit_allows_spaced_slot_insertions(before, after):
 def test_validate_template_edit_rejects_spaced_slots_and_fixed_text_misuse(before, after):
     with pytest.raises(ValueError, match="固定文字"):
         draft._validate_template_edit(before, after)
+
+
+@pytest.mark.parametrize(("before", "after"), [
+    ("姓名：资质等级", "姓名：韦永勇\u3000资质等级：二级注册建造师（机电工程）"),
+    ("3、***项目，合同额***万元", "3、固阳-白云鄂博输气管道工程阴极保护，合同额185.0752万元"),
+    ("……", "5、长春分公司站内阴极保护低标准治理及维修，合同额56.68万元"),
+    ("年毕业于                  学校            专业", "2016年毕业于 哈尔滨理工大学 电气工程及其自动化 专业"),
+    ("      年毕业于            学校        专业", "2013年毕业于 淄博职业学院 电力系统自动化技术 专业"),
+    ("      年毕业于            学校        专业", "【待办-P1-#11】"),
+])
+def test_validate_template_edit_allows_real_bid_slot_patterns(before, after):
+    assert draft._validate_template_edit(before, after) is True
+
+
+def test_source_section_strips_sectpr_footer_reference_before_rel_check():
+    from docx.oxml import OxmlElement
+
+    doc = Document()
+    p = doc.add_paragraph("日期：____年__月__日")
+    p_pr = p._p.get_or_add_pPr()
+    sect_pr = OxmlElement("w:sectPr")
+    footer_ref = OxmlElement("w:footerReference")
+    footer_ref.set(qn("w:type"), "default")
+    footer_ref.set(qn("r:id"), "rIdFooter99")
+    sect_pr.append(footer_ref)
+    p_pr.append(sect_pr)
+
+    wrapper = draft._prepared_docx_section(
+        {
+            "type": "source_section", "source_id": "t", "start_block": 1, "end_block": 1,
+            "edits": [[1, "____年__月__日", "2026年12月27日"]],
+        },
+        doc,
+        {"blocks": [{"block": 1, "body_index": 0, "text": "日期：____年__月__日"}]},
+    )
+    paras = wrapper.findall(qn("w:p"))
+    assert len(paras) == 1
+    assert draft._paragraph_plain_text(paras[0]) == "日期：2026年12月27日"
+    assert not paras[0].xpath(".//w:sectPr | .//w:footerReference")

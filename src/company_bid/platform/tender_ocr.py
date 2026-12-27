@@ -824,7 +824,7 @@ def _read_page(ctx, row, page, work, config, backend, guard, credential, recover
 
 
 def read_tender_pdf(ctx, row, work, backend, guard, credential=None, *, is_main=True,
-                    overrides=None, recoveries=None, on_progress=None):
+                    overrides=None, recoveries=None, on_progress=None, verified_cache_sink=None):
     """Freeze scan readings in physical order, with an explicit record for unread annex pages."""
     config = ocr_configuration()
     text_fingerprint = ocr_configuration(purpose=TEXT_PURPOSE)["engine_fingerprint_sha256"]
@@ -835,6 +835,8 @@ def read_tender_pdf(ctx, row, work, backend, guard, credential=None, *, is_main=
     page_num = None
     total = 0
     scans, unread_pages = [], []
+    ordinary_texts: list[str] = []
+    symbol_counts: dict[str, int] = {}
     dispatches, readings = Counter(), Counter()
     native = blank = flagged = symbols = 0
 
@@ -879,6 +881,9 @@ def read_tender_pdf(ctx, row, work, backend, guard, credential=None, *, is_main=
                 blank += page.blank
                 flagged += bool(page.pua_symbol_count)
                 symbols += page.pua_symbol_count
+                if page.pua_symbol_count:
+                    symbol_counts[str(page.number)] = page.pua_symbol_count
+                ordinary_texts.append("" if page.image_only else page.native_text)
                 if not page.image_only:
                     continue
                 publish("ocr_page_start")
@@ -923,6 +928,20 @@ def read_tender_pdf(ctx, row, work, backend, guard, credential=None, *, is_main=
         if row["role"] == "tender" and not (native or scans or unread_pages):
             raise ProviderFailure("SEMI_FINISHED_TENDER_NATIVE_TEXT_REQUIRED")
         _verify_source(row, store)
+        if verified_cache_sink is not None:
+            verified_cache_sink[row["source_id"]] = {
+                "source_sha256": row["sha256"],
+                "role": row.get("role", "tender"),
+                "reading_version": PDF_READING_POLICY_CURRENT,
+                "ocr_entries_sha256": digest(sorted(
+                    [s["page"], s["rendered_png_sha256"], int(s.get("rotate_cw", 0))] for s in scans
+                )),
+                "unread_entries_sha256": digest(sorted(
+                    [u["page"], u["rendered_png_sha256"]] for u in unread_pages
+                )),
+                "ordinary_texts": ordinary_texts,
+                "symbol_counts": symbol_counts,
+            }
         publish("pdf_done")
     except (ProviderFailure, official.MaterialDeepSeekOCRFailure, RunBudgetExceeded, StorageError, OSError) as exc:
         code = getattr(exc, "code", "SEMI_FINISHED_TENDER_OCR_STORAGE_ERROR")

@@ -487,7 +487,7 @@ def test_transport_drains_a_real_bounded_local_child_without_network(monkeypatch
 
 
 @pytest.mark.parametrize(("backend", "frozen_seconds", "remaining", "freeze_seconds", "expected_end"), [
-    ("deepseek", 3600, None, 1200, 2100),
+    ("deepseek", 3600, None, 1200, 2700),
     ("deepseek", 3600, None, 3200, 3600),
     ("deepseek", 900, None, 800, 900),
     ("deepseek", 3600, 1000, 950, 1000),
