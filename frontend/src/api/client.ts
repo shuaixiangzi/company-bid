@@ -37,6 +37,12 @@ import type {
   WritingHabitPatchPayload,
   WritingHabitSamplePayload,
   WritingHabitsResponse,
+  LetterTemplateCreatePayload,
+  LetterTemplateExtractResponse,
+  LetterTemplateItem,
+  LetterTemplatePatchPayload,
+  LetterTemplateSamplePayload,
+  LetterTemplatesResponse,
   DeliverableFile,
   FinalBidAuditDetail,
   FinalBidAuditSummary,
@@ -465,6 +471,54 @@ export const api = {
     }
     form.append('file', file, file.name);
     return request<WritingHabitExtractResponse>('/company/writing-habits/extract-from-docx', {
+      method: 'POST',
+      body: form,
+    });
+  },
+  listLetterTemplates(enabledOnly = false): Promise<LetterTemplatesResponse> {
+    const q = enabledOnly ? '?enabled_only=true' : '';
+    return request<LetterTemplatesResponse>(`/company/letter-templates${q}`);
+  },
+  createLetterTemplate(payload: LetterTemplateCreatePayload): Promise<LetterTemplateItem> {
+    return request<LetterTemplateItem>('/company/letter-templates', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  updateLetterTemplate(templateId: string, payload: LetterTemplatePatchPayload): Promise<LetterTemplateItem> {
+    return request<LetterTemplateItem>(`/company/letter-templates/${encodeURIComponent(templateId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  },
+  deleteLetterTemplate(templateId: string): Promise<void> {
+    return request<void>(`/company/letter-templates/${encodeURIComponent(templateId)}`, {
+      method: 'DELETE',
+    });
+  },
+  resetLetterTemplates(): Promise<LetterTemplatesResponse> {
+    return request<LetterTemplatesResponse>('/company/letter-templates/reset-defaults', {
+      method: 'POST',
+    });
+  },
+  async downloadLetterTemplateSampleDocx(payload: LetterTemplateSamplePayload): Promise<{ blob: Blob; filename: string }> {
+    const response = await requestResponse('/company/letter-templates/sample-docx', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    const blob = await response.blob();
+    const disp = response.headers.get('Content-Disposition') || '';
+    const m = disp.match(/filename\*=UTF-8''([^;]+)/i);
+    const filename = m ? decodeURIComponent(m[1]) : `${payload.title || '函件模板'}-样稿预览.docx`;
+    return { blob, filename };
+  },
+  extractLetterTemplateFromDocx(file: File, userHint?: string): Promise<LetterTemplateExtractResponse> {
+    const form = new FormData();
+    if (userHint && userHint.trim()) {
+      form.append('user_hint', userHint.trim());
+    }
+    form.append('file', file, file.name);
+    return request<LetterTemplateExtractResponse>('/company/letter-templates/extract-from-docx', {
       method: 'POST',
       body: form,
     });

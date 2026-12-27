@@ -35,6 +35,7 @@ import Icon from '@/components/Icon.vue';
 import CompanyMaterialDetailModal from '@/components/CompanyMaterialDetailModal.vue';
 import CompanyMaterialPreviewModal from '@/components/CompanyMaterialPreviewModal.vue';
 import CompanyWritingHabitsPanel from '@/components/CompanyWritingHabitsPanel.vue';
+import CompanyLetterTemplatesPanel from '@/components/CompanyLetterTemplatesPanel.vue';
 import ArchivePackageCardModal from '@/components/ArchivePackageCardModal.vue';
 import ArchivePdfPageTaggerModal from '@/components/ArchivePdfPageTaggerModal.vue';
 import MonthlySocialSecurityModal from '@/components/MonthlySocialSecurityModal.vue';
@@ -55,7 +56,7 @@ import { inferFilenameHints, mergePerFileHints } from '@/utils/filenameHints';
 const { isSuperadmin } = useAuth();
 const toast = useToast();
 
-const activeTab = ref<'materials' | 'profile' | 'habits'>('materials');
+const activeTab = ref<'materials' | 'profile' | 'habits' | 'letters'>('materials');
 const loading = ref(true);
 const loadError = ref('');
 const showHealthDrawer = ref(false);
@@ -2206,6 +2207,14 @@ onMounted(loadAll);
       >
         写标习惯手册
       </button>
+      <button
+        type="button"
+        class="tab-btn"
+        :class="{ active: activeTab === 'letters' }"
+        @click="activeTab = 'letters'"
+      >
+        常用函件模板
+      </button>
     </div>
 
     <!-- Tab 1: Materials -->
@@ -3782,6 +3791,9 @@ onMounted(loadAll);
 
     <!-- Tab 3: Company Writing Habits Playbook -->
     <CompanyWritingHabitsPanel v-else-if="activeTab === 'habits'" />
+
+    <!-- Tab 4: Company Standard Letter / Commitment Templates -->
+    <CompanyLetterTemplatesPanel v-else-if="activeTab === 'letters'" />
 
     <!-- Simplified Upload Modal (advanced facts & technical options folded cleanly) -->
     <div v-if="showUploadModal" class="modal-backdrop" @click.self="showUploadModal = false">

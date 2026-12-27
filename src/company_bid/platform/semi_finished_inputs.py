@@ -618,6 +618,8 @@ def freeze_inputs(ctx, data, work, guard, *, backend=None, credential=None, on_p
         manifest["excluded_tender_files"] = excluded_tender_files
     if writing_habits := data.get("platform_writing_habits"):
         manifest["writing_habits"] = write_json_binding(work, "writing-habits.private.json", list(writing_habits))
+    if letter_templates := data.get("platform_letter_templates"):
+        manifest["letter_templates"] = write_json_binding(work, "letter-templates.private.json", list(letter_templates))
     active_pdf_ids = {row["source_id"] for row in tender}
     filtered_pdf_cache = {sid: entry for sid, entry in verified_pdf_cache.items() if sid in active_pdf_ids}
     if filtered_pdf_cache:

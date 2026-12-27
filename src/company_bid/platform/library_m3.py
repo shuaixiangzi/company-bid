@@ -820,6 +820,132 @@ class Library:
             self.db._audit(connection, "company.writing_habit_extracted_from_docx", actor_id=actor_id)
         return result
 
+    def list_letter_templates(self, actor_id, *, enabled_only: bool = False):
+        from .letter_templates import (
+            LETTER_CATEGORIES,
+            LETTER_PRECEDENCE_RULE_ZH,
+            STANDARD_PLACEHOLDERS,
+            list_letter_templates,
+        )
+
+        with self.db._transaction() as connection:
+            self.db._actor(connection, actor_id)
+            self._company(connection)
+            items = list_letter_templates(connection, enabled_only=enabled_only)
+        return {
+            "precedence_rule": LETTER_PRECEDENCE_RULE_ZH,
+            "categories": list(LETTER_CATEGORIES),
+            "placeholders": list(STANDARD_PLACEHOLDERS),
+            "items": items,
+        }
+
+    def create_letter_template(self, actor_id, body):
+        from .letter_templates import create_letter_template
+
+        with self.db._transaction() as connection:
+            self._admin(connection, actor_id)
+            self._company(connection, write=True)
+            item = create_letter_template(connection, actor_id, body)
+            self.db._audit(connection, "company.letter_template_created", actor_id=actor_id)
+        return item
+
+    def update_letter_template(self, actor_id, template_id: str, body):
+        from .letter_templates import update_letter_template
+
+        with self.db._transaction() as connection:
+            self._admin(connection, actor_id)
+            self._company(connection, write=True)
+            item = update_letter_template(connection, actor_id, template_id, body)
+            self.db._audit(connection, "company.letter_template_updated", actor_id=actor_id)
+        return item
+
+    def delete_letter_template(self, actor_id, template_id: str):
+        from .letter_templates import delete_letter_template
+
+        with self.db._transaction() as connection:
+            self._admin(connection, actor_id)
+            self._company(connection, write=True)
+            delete_letter_template(connection, template_id)
+            self.db._audit(connection, "company.letter_template_deleted", actor_id=actor_id)
+
+    def reset_letter_templates(self, actor_id):
+        from .letter_templates import (
+            LETTER_CATEGORIES,
+            LETTER_PRECEDENCE_RULE_ZH,
+            STANDARD_PLACEHOLDERS,
+            list_letter_templates,
+            seed_builtin_letter_templates,
+        )
+
+        with self.db._transaction() as connection:
+            self._admin(connection, actor_id)
+            self._company(connection, write=True)
+            seed_builtin_letter_templates(connection, overwrite_existing=True)
+            self.db._audit(connection, "company.letter_templates_reset", actor_id=actor_id)
+            items = list_letter_templates(connection)
+        return {
+            "precedence_rule": LETTER_PRECEDENCE_RULE_ZH,
+            "categories": list(LETTER_CATEGORIES),
+            "placeholders": list(STANDARD_PLACEHOLDERS),
+            "items": items,
+        }
+
+    def render_letter_template_sample(
+        self, actor_id, sample_body=None, *, template_id: str | None = None
+    ) -> tuple[bytes, str]:
+        from .letter_templates import (
+            LetterTemplateSampleRequest,
+            get_letter_template,
+            render_letter_template_sample_docx,
+        )
+
+        with self.db._transaction() as connection:
+            self.db._actor(connection, actor_id)
+            company = self._company(connection)
+            company_name = str((company or {}).get("name") or "青岛雅合科技发展有限公司")
+            if template_id is not None:
+                item = get_letter_template(connection, template_id)
+                req = LetterTemplateSampleRequest(
+                    title=item["title"],
+                    salutation=item["salutation"],
+                    body_text=item["body_text"],
+                    signoff_lines=item.get("signoff_lines") or [],
+                    company_name=company_name,
+                )
+            else:
+                req = sample_body
+                if req and not req.company_name:
+                    req = req.model_copy(update={"company_name": company_name})
+        return render_letter_template_sample_docx(req)
+
+    def extract_letter_template_from_docx(self, actor_id, incoming, *, user_hint: str = "") -> dict[str, Any]:
+        from .archive_assistant_provider import ArchiveAssistantError
+        from .letter_template_extractor import extract_letter_template_from_docx
+        from .uploads import LibraryProblem, detect_type
+
+        self.require_admin(actor_id)
+        try:
+            detect_type(incoming, frozenset({"docx"}))
+        except LibraryProblem as exc:
+            if exc.code in {"upload_unsupported_format", "upload_legacy_office"}:
+                raise ArchiveAssistantError(
+                    422,
+                    "letter_extract_docx_only",
+                    "仅支持上传 .docx 格式的 Word 片段（若为旧版 .doc 请先在 Word / WPS 中另存为 .docx 后再上传）。",
+                ) from exc
+            raise
+        result = extract_letter_template_from_docx(
+            self,
+            incoming.temporary,
+            filename=incoming.filename,
+            user_hint=user_hint,
+        )
+        with self.db._transaction() as connection:
+            self.db._actor(connection, actor_id)
+            self._company(connection)
+            self.db._audit(connection, "company.letter_template_extracted_from_docx", actor_id=actor_id)
+        return result
+
     @staticmethod
     def _material(connection, material_id, version=None):
         row = connection.execute(_MATERIALS + """ WHERE v.material_id = %s AND (%s::integer IS NULL OR v.version = %s)
@@ -2303,10 +2429,13 @@ class Library:
         ).fetchone()["n"])
         use_light = bool(light_snapshot) if light_snapshot is not None else (entity_count > light_snapshot_threshold())
         frozen_writing_habits = []
+        frozen_letter_templates = []
         if semi_finished:
+            from .letter_templates import load_frozen_letter_templates
             from .writing_habits import load_frozen_writing_habits
 
             frozen_writing_habits = load_frozen_writing_habits(connection)
+            frozen_letter_templates = load_frozen_letter_templates(connection)
 
         if use_light:
             today_date = datetime.now(_COMPANY_TIMEZONE).date()
@@ -2342,6 +2471,7 @@ class Library:
             return FrozenLibrary(
                 {"manifest": manifest, **({ORIGINS_KEY: origins} if origins else {}),
                  **({"platform_writing_habits": frozen_writing_habits} if frozen_writing_habits else {}),
+                 **({"platform_letter_templates": frozen_letter_templates} if frozen_letter_templates else {}),
                  **({"platform_expired_certificates": expired_creds} if expired_creds else {}),
                  "platform_library_snapshot": {
                      "snapshot_mode": "light",
@@ -2539,6 +2669,7 @@ class Library:
              **({"platform_archive_embeddings": vector_binding} if vector_binding else {}),
              **({"platform_archive_pdf_ocr": lazy_pdf_ocr_rows} if lazy_pdf_ocr_rows else {}),
              **({"platform_writing_habits": frozen_writing_habits} if frozen_writing_habits else {}),
+             **({"platform_letter_templates": frozen_letter_templates} if frozen_letter_templates else {}),
              **({"platform_expired_certificates": expired_creds} if expired_creds else {}),
              "platform_library_snapshot": {
                  "snapshot_mode": "full",

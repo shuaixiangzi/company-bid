@@ -458,14 +458,7 @@ _BID_META_PREFIX_RE = re.compile(
     r"|^依据\s*[：:]\s*(?:采购文件|招标文件|比选文件|询比文件|谈判文件|需求一览表|技术规范书)"
 )
 _BID_UNMARKED_META_PROSE_RE = re.compile(
-    r"本(?:文件|稿|表|索引|项)(?:仅作编制说明|不作结论|未作结论|不做结论|不作判定|未代算(?:任何)?自评分|不作得分预估|不自评|仅留占位|据[“\"「]?无原件依据)"
-    r"|未增减[、,，]?未归并"
-    r"|库内(?:另有\s*\d+\s*项|审计报告缺页情况|已核在职|已核原图转录|未误报页数)"
-    r"|候选待经办确认"
-    r"|(?:原表|仅)存档"
-    r"|[“\"「]?(?:商务文件|技术文件|价格文件)[”\"」]?端口仅上传"
-    r"|填写路径\s*[：:]\s*(?:价格文件|商务文件|技术文件)"
-    r"|请经办(?:按原表格式复核|另行核对|书面确认后补入|最终确认|复核)"
+    r"本(?:文件|稿|表|索引|项)(?:仅作编制说明|不作结论|未作结论|不做结论|不作判定|未代算(?:任何)?自评分|不作得分预估|不自评)"
     r"|原件参考格式\s*[（(]原文转录"
     r"|本目录为\s*Word\s*自动目录域"
     r"|与[《<]待办与风险清单[》>]P[0-3]\s*一一对应"
@@ -3149,6 +3142,75 @@ def _preserves_response_form(native, rendered):
     return True
 
 
+def _is_pdf_page_border_frame(native, page, other_grids):
+    """Detect outer PDF page-border frames (wrapping headings/instructions + page number)
+    that PyMuPDF detects as a 2x1 or 2x2 grid but are NOT fillable response forms."""
+    rows = native.get("rows") or []
+    if not rows or len(rows) > 2:
+        return False
+    non_empty_cols = {
+        c_idx
+        for row in rows
+        for c_idx, cell in enumerate(row)
+        if str(cell or "").strip()
+    }
+    if len(non_empty_cols) > 1:
+        return False
+    all_text = "\n".join(str(cell or "").strip() for row in rows for cell in row if str(cell or "").strip())
+    if not all_text:
+        return False
+    # Case 1: Outer wrapper box containing another real inner table's labels on the same page
+    for other in other_grids:
+        if other is native:
+            continue
+        other_labels = [
+            lbl for r in other.get("rows") or [] for c in r
+            if (lbl := _response_form_label(c)) and len(lbl) >= 2 and not lbl.isdigit()
+        ]
+        if len(other_labels) >= 2 and all(lbl in _response_form_label(all_text) for lbl in other_labels[:4]):
+            return True
+    # Case 2: 2-row single-column page frame whose bottom row is/ends with the physical page number
+    # and whose top row is a multi-line heading/instruction block without tabular column headers.
+    last_row_text = "\n".join(str(c or "").strip() for c in rows[-1] if str(c or "").strip()).strip()
+    page_str = str(page)
+    ends_with_page = (
+        last_row_text == page_str
+        or last_row_text.endswith(f"\n{page_str}")
+        or bool(re.search(rf"(?:^|\s|第){re.escape(page_str)}\s*页?$", last_row_text))
+    )
+    if ends_with_page:
+        first_row_lines = [ln.strip() for ln in "\n".join(str(c or "") for c in rows[0]).splitlines() if ln.strip()]
+        if len(first_row_lines) >= 2:
+            return True
+    return False
+
+
+def _docx_source_table_matches_native(native, docx_table):
+    """Official DOCX source_table cloned directly from the tender already preserves native form geometry.
+    PDF grid extraction occasionally adds a trailing blank row or merges differently from OOXML,
+    so accept either strict form preservation or high fixed-label overlap."""
+    trimmed_native = dict(native)
+    n_rows = list(native.get("rows") or [])
+    while len(n_rows) > 1 and not any(str(c or "").strip() for c in n_rows[-1]):
+        n_rows.pop()
+    trimmed_native["rows"] = n_rows
+    if _preserves_response_form(native, docx_table) or _preserves_response_form(trimmed_native, docx_table):
+        return True
+    native_labels = list(dict.fromkeys(
+        lbl for row in n_rows for cell in row
+        if (lbl := _response_form_label(cell)) and len(lbl) >= 2 and not lbl.isdigit()
+    ))
+    if not native_labels:
+        return False
+    docx_joined = "\n".join(
+        _response_form_label(cell) for row in docx_table.get("rows") or [] for cell in row
+    )
+    if not docx_joined:
+        return False
+    hits = sum(1 for lbl in native_labels if lbl in docx_joined)
+    return hits >= max(1, int(len(native_labels) * 0.7 + 0.999))
+
+
 def _check_native_response_forms(loaded_knowledge, docs, findings):
     read_grids = getattr(loaded_knowledge, "_page_grids", None)
     if not callable(read_grids):
@@ -3157,18 +3219,35 @@ def _check_native_response_forms(loaded_knowledge, docs, findings):
     if not windows:
         return
     main = (getattr(loaded_knowledge, "pdf_row", None) or {}).get("source_id")
+    docx_blocks_map = getattr(loaded_knowledge, "docx_blocks", {}) or {}
     consumed = set()
     for source_id, page, key, blocks in _response_form_source_groups(loaded_knowledge, windows):
         raw = [draft for draft in blocks if draft["type"] == "table"]
         if not raw:
             continue
-        for number, native in enumerate(read_grids(page, source_id), 1):
+        page_grids = list(read_grids(page, source_id))
+        docx_sources = []
+        for blk in blocks:
+            if blk["type"] != "source_table" or blk.get("block") is None:
+                continue
+            sid = blk.get("source_id")
+            doc_blks = docx_blocks_map.get(sid, ())
+            b_idx = blk.get("block")
+            if isinstance(b_idx, int) and 1 <= b_idx <= len(doc_blks):
+                cand = doc_blks[b_idx - 1]
+                if cand.get("type") == "table":
+                    docx_sources.append(cand)
+        issued = [item for block in blocks if block["type"] == "issued_form"
+                  for item in docx_blocks_map.get(block.get("source_id"), ())
+                  if item["type"] == "table"]
+        for number, native in enumerate(page_grids, 1):
+            if _is_pdf_page_border_frame(native, page, page_grids):
+                continue
             if any(item["type"] == "source_table" and item.get("source_id", main) == source_id
                    and item.get("page") == page and item.get("table") == number for item in blocks):
                 continue
-            issued = [item for block in blocks if block["type"] == "issued_form"
-                      for item in getattr(loaded_knowledge, "docx_blocks", {}).get(block.get("source_id"), ())
-                      if item["type"] == "table"]
+            if any(_docx_source_table_matches_native(native, dt) for dt in docx_sources):
+                continue
             match = next((table for table in [*raw, *issued]
                           if id(table) not in consumed and _preserves_response_form(native, table)), None)
             if match is not None:

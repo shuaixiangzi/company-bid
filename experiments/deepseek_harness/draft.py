@@ -354,6 +354,16 @@ _PLACEHOLDER_CHARS = set("_＿﹍﹏*＊…")
 _PLACEHOLDER_SUFFIX_RE = re.compile(
     r"(?<=[_＿﹍﹏*＊]{2})(?:项目|工程|名称|公司|单位|姓名|学校|专业)"
 )
+_UNIT_PLACEHOLDER_X_RE = re.compile(
+    r"(?<![A-Za-z0-9])[xX](?=\s*(?:年|月|日|天|个|项|次|万元|元|%|％))"
+)
+_SLASH_CHOICE_RE = re.compile(
+    r"(?:是/否|是／否|有/无|有／无|接受/不接受|同意/不同意|满足/不满足|具备/不具备|存在/不存在|含/不含|需要/不需要|偏离/无偏离)"
+)
+_EXAMPLE_LIST_ITEM_RE = re.compile(
+    r"(?:^|[\n；;])\s*(?:(?:\d{1,2})[、.．]|[（(]\d{1,2}[）)])[^\n；;]{1,80}"
+)
+_MULTI_DIGIT_RE = re.compile(r"[\d０-９]{2,}")
 _BARE_FIELD_END_RE = re.compile(
     r"(?:^|[：:\s\u3000\n])(?:资质等级|执业资格|技术职称|职称等级|专业等级|学历学位|工作年限|"
     r"项目名称|单位名称|公司名称|姓名|职务|岗位|职称|专业|学历|学位|年龄|性别|等级|编号|证号|日期|地址|电话|传真|邮编)\Z"
@@ -430,6 +440,45 @@ def _editable_mask(text):
     for match in _PLACEHOLDER_SUFFIX_RE.finditer(text):
         for idx in range(match.start(), match.end()):
             mask[idx] = True
+    for match in _UNIT_PLACEHOLDER_X_RE.finditer(text):
+        for idx in range(match.start(), match.end()):
+            mask[idx] = True
+    for match in _SLASH_CHOICE_RE.finditer(text):
+        for idx in range(match.start(), match.end()):
+            mask[idx] = True
+    # Enumerated placeholder example lists (e.g. "1、***项目，合同额***万元；2、***项目…")
+    # where >=2 consecutive numbered items each carry placeholder markers and no real multi-digit figures.
+    items = list(_EXAMPLE_LIST_ITEM_RE.finditer(text))
+    run_items = []
+    def _flush_example_run(run):
+        if len(run) < 2:
+            return
+        start = run[0].start()
+        if text[start] in "\n；;":
+            start += 1
+        end = run[-1].end()
+        tail_m = re.match(r"[\s；;，,。]*[…\.]{2,}[\s；;，,。]*", text[end:])
+        if tail_m:
+            end += tail_m.end()
+        for idx in range(start, end):
+            mask[idx] = True
+
+    for m in items:
+        seg = m.group(0)
+        has_ph = any(ch in _PLACEHOLDER_CHARS for ch in seg)
+        # Strip leading index digits before checking for established multi-digit numbers
+        body_no_idx = re.sub(r"^[\n；;\s]*(?:(?:\d{1,2})[、.．]|[（(]\d{1,2}[）)])", "", seg)
+        has_real_num = bool(_MULTI_DIGIT_RE.search(body_no_idx))
+        if has_ph and not has_real_num:
+            if run_items and m.start() - run_items[-1].end() <= 4:
+                run_items.append(m)
+            else:
+                _flush_example_run(run_items)
+                run_items = [m]
+        else:
+            _flush_example_run(run_items)
+            run_items = []
+    _flush_example_run(run_items)
     return mask
 
 
@@ -503,9 +552,14 @@ def _spaced_slot_allowed(text, start, end, mark):
         return False
     if right < len(text) and any(text.startswith(unit, right) for unit in _UNIT_TOKENS):
         return True
-    if left > 0 and text[left - 1] in "：:":
+    if left > 0 and text[left - 1] in "：:￥¥$":
         return True
     if _paren_slot_prompt(text, right):
+        return True
+    # Wide visual blank gap (>=4 half-width spaces, e.g. "    " or two full-width "　　")
+    # inside Chinese prose is a deliberate fill-in-the-blank slot, distinct from 2-space label kerning.
+    visual_width = sum(2 if ch == "\u3000" else 1 for ch in text[left:right])
+    if visual_width >= 4:
         return True
     if mark:
         return bool((left > 0 and mark[left - 1]) or (right < len(text) and mark[right]))
@@ -556,6 +610,9 @@ def _insertion_allowed(text, mask, pos, inserted):
 def _replacement_allowed(removed, inserted):
     if not removed:
         return True
+    if _SLASH_CHOICE_RE.fullmatch(removed.strip()):
+        sides = re.split(r"[/／]", removed.strip())
+        return _is_todo_only_text(inserted) or inserted.strip() in sides
     if (any(char in _CHECKBOX_CHARS for char in removed)
             and all(char in _CHECKBOX_CHARS or char.isspace() for char in removed)):
         return _checkbox_only_output(inserted)
@@ -3816,6 +3873,15 @@ def _publish(db, args, *, allow_degraded=False):
                 }
             if not dest.exists():
                 stage.mkdir()
+                clean_summary = None
+                try:
+                    if __package__:
+                        from . import clean_room as _clean_room
+                    else:
+                        import clean_room as _clean_room
+                    render_docs, clean_summary = _clean_room.clean_bid_docs(render_docs, root=root)
+                except Exception:
+                    clean_summary = None
                 for role in active:
                     try:
                         _render(role,render_docs[role],stage/(active[role]+".docx"),title,names=active)

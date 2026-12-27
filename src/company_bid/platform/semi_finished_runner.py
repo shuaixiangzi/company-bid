@@ -206,9 +206,10 @@ def runner_fingerprint() -> str:
     paths = [source / name for name in (
         "semi_finished_runner.py", "semi_finished_inputs.py", "semi_finished_process.py", "semi_finished_revise.py",
         "protected_pricing.py", "pdf_embedded.py", "tender_embedded_intake.py", "uploads.py",
-        "tender_ocr.py", "tender_ocr_recovery.py", "tender_ocr_overrides.py", "tender_file_roles.py", "writing_habits.py")]
+        "tender_ocr.py", "tender_ocr_recovery.py", "tender_ocr_overrides.py", "tender_file_roles.py",
+        "writing_habits.py", "letter_templates.py")]
     paths.extend(root / name for name in (
-        "server.py", "draft.py", "preview.py", "wps_export.ps1", "guardrail.py", "knowledge.py",
+        "server.py", "draft.py", "clean_room.py", "preview.py", "wps_export.ps1", "guardrail.py", "knowledge.py",
         "freeze_blind.py", "package_index.py", "business-semi-finished.zh.md", "business-tech-l1-semi-finished.zh.md",
         "runner/run_sdk.py", "runner/verify-wire.mjs", "runner/budget-v3.mjs", "runner/settled-usage.mjs",
         "runner/settle-platform.mjs"))
@@ -930,7 +931,7 @@ def _copy_sqlite_readonly(source: Path, dest: Path) -> None:
 
 def _try_host_publish(ctx, harness: Path, manifest_path: str, output: Path, title: str,
                       env: dict, work: Path, guard, deadline: float, *, allow_degraded: bool,
-                      write_scope: str | None = None) -> dict | None:
+                      write_scope: str | None = None, credential: str | None = None) -> dict | None:
     effective_scope = _resolve_write_scope(ctx.execution_config) if write_scope is None else (
         write_scope if write_scope in VALID_WRITE_SCOPES else "business_only"
     )
@@ -942,6 +943,8 @@ def _try_host_publish(ctx, harness: Path, manifest_path: str, output: Path, titl
         str(harness), manifest_path, str(output), "1" if allow_degraded else "0",
     ]
     sub_env = {**env, "COMPANY_BID_OFFLINE_PROJECT_TITLE": title, "DSH_BID_WRITE_SCOPE": effective_scope}
+    if credential:
+        sub_env[_KEY_ENV] = credential
     with work_slot("render", ctx=ctx):
         code = run_process(
             command, cwd=work, env=sub_env,
@@ -1572,6 +1575,7 @@ def _run_revise(ctx, data, revise_cfg: dict, backend: str, harness: Path, store,
     if guardrail_warnings is not None:
         stats["guardrail_warnings"] = guardrail_warnings
     selected_habits: list[str] = []
+    selected_letters: list[str] = []
     ev_log = output / "tool-events.private.jsonl"
     if ev_log.is_file():
         try:
@@ -1583,10 +1587,29 @@ def _run_revise(ctx, data, revise_cfg: dict, backend: str, harness: Path, store,
                     for hid in (ev.get("arguments") or {}).get("habit_ids") or ["all"]:
                         if isinstance(hid, str) and hid not in selected_habits:
                             selected_habits.append(hid)
+                elif ev.get("tool") == "bid_company_letter_templates" and ev.get("ok"):
+                    for tid in (ev.get("arguments") or {}).get("template_ids") or ["all"]:
+                        if isinstance(tid, str) and tid not in selected_letters:
+                            selected_letters.append(tid)
         except Exception:
             pass
     if selected_habits:
         stats["selected_writing_habits"] = selected_habits
+    if selected_letters:
+        stats["selected_letter_templates"] = selected_letters
+    clean_audit_path = output / "clean-room-audit.private.json"
+    if clean_audit_path.is_file():
+        try:
+            ca = _json(clean_audit_path)
+            stats["clean_room_summary"] = {
+                "status": ca.get("status"),
+                "candidate_count": int(ca.get("candidate_count") or 0),
+                "applied_count": int(ca.get("applied_count") or 0),
+                "counts_by_action": ca.get("counts_by_action") or {},
+                "cost_cny": (ca.get("meta") or {}).get("cost_cny"),
+            }
+        except Exception:
+            pass
     refs = {role: ctx.store_bytes(_DOCUMENTS[role][0], blob, DOCX_MEDIA_TYPE) for role, blob in docs.items()}
     return {"files": refs, "semi_finished_summary": stats}
 
@@ -1770,6 +1793,7 @@ def _run_continue(ctx, data, continue_cfg: dict, backend: str, harness: Path, st
     if guardrail_warnings is not None:
         stats["guardrail_warnings"] = guardrail_warnings
     selected_habits: list[str] = []
+    selected_letters: list[str] = []
     ev_log = output / "tool-events.private.jsonl"
     if ev_log.is_file():
         try:
@@ -1781,10 +1805,29 @@ def _run_continue(ctx, data, continue_cfg: dict, backend: str, harness: Path, st
                     for hid in (ev.get("arguments") or {}).get("habit_ids") or ["all"]:
                         if isinstance(hid, str) and hid not in selected_habits:
                             selected_habits.append(hid)
+                elif ev.get("tool") == "bid_company_letter_templates" and ev.get("ok"):
+                    for tid in (ev.get("arguments") or {}).get("template_ids") or ["all"]:
+                        if isinstance(tid, str) and tid not in selected_letters:
+                            selected_letters.append(tid)
         except Exception:
             pass
     if selected_habits:
         stats["selected_writing_habits"] = selected_habits
+    if selected_letters:
+        stats["selected_letter_templates"] = selected_letters
+    clean_audit_path = output / "clean-room-audit.private.json"
+    if clean_audit_path.is_file():
+        try:
+            ca = _json(clean_audit_path)
+            stats["clean_room_summary"] = {
+                "status": ca.get("status"),
+                "candidate_count": int(ca.get("candidate_count") or 0),
+                "applied_count": int(ca.get("applied_count") or 0),
+                "counts_by_action": ca.get("counts_by_action") or {},
+                "cost_cny": (ca.get("meta") or {}).get("cost_cny"),
+            }
+        except Exception:
+            pass
     refs = {role: ctx.store_bytes(_DOCUMENTS[role][0], blob, DOCX_MEDIA_TYPE) for role, blob in docs.items()}
     return {"files": refs, "semi_finished_summary": stats}
 
@@ -1929,7 +1972,8 @@ def run_semi_finished(ctx, data) -> dict:
                     record_event=True,
                 )
                 fallback = _try_host_publish(
-                    ctx, harness, manifest["path"], output, title, env, work, guard, deadline, allow_degraded=True,
+                    ctx, harness, manifest["path"], output, title, env, work, guard, deadline,
+                    allow_degraded=True, credential=credential,
                 )
                 if not fallback or not fallback.get("version"):
                     fail_status, fail_reason = _read_host_publish_failure(output)
@@ -2056,6 +2100,7 @@ def run_semi_finished(ctx, data) -> dict:
     if guardrail_warnings is not None:
         stats["guardrail_warnings"] = guardrail_warnings
     selected_habits: list[str] = []
+    selected_letters: list[str] = []
     ev_log = output / "tool-events.private.jsonl"
     if ev_log.is_file():
         try:
@@ -2067,10 +2112,29 @@ def run_semi_finished(ctx, data) -> dict:
                     for hid in (ev.get("arguments") or {}).get("habit_ids") or ["all"]:
                         if isinstance(hid, str) and hid not in selected_habits:
                             selected_habits.append(hid)
+                elif ev.get("tool") == "bid_company_letter_templates" and ev.get("ok"):
+                    for tid in (ev.get("arguments") or {}).get("template_ids") or ["all"]:
+                        if isinstance(tid, str) and tid not in selected_letters:
+                            selected_letters.append(tid)
         except Exception:
             pass
     if selected_habits:
         stats["selected_writing_habits"] = selected_habits
+    if selected_letters:
+        stats["selected_letter_templates"] = selected_letters
+    clean_audit_path = output / "clean-room-audit.private.json"
+    if clean_audit_path.is_file():
+        try:
+            ca = _json(clean_audit_path)
+            stats["clean_room_summary"] = {
+                "status": ca.get("status"),
+                "candidate_count": int(ca.get("candidate_count") or 0),
+                "applied_count": int(ca.get("applied_count") or 0),
+                "counts_by_action": ca.get("counts_by_action") or {},
+                "cost_cny": (ca.get("meta") or {}).get("cost_cny"),
+            }
+        except Exception:
+            pass
     refs = {role: ctx.store_bytes(_DOCUMENTS[role][0], blob, DOCX_MEDIA_TYPE) for role, blob in docs.items()}
     return {"files": refs, "semi_finished_summary": stats}
 

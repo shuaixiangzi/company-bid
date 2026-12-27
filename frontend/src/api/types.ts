@@ -142,6 +142,83 @@ export interface WritingHabitExtractResponse {
   };
 }
 
+export interface LetterPlaceholderItem {
+  token: string;
+  label: string;
+}
+
+export interface LetterTemplateItem {
+  template_id: string;
+  title: string;
+  category: string;
+  bid_types: string[];
+  enabled: boolean;
+  is_builtin: boolean;
+  sort_order: number;
+  trigger_hint: string;
+  when_to_skip: string;
+  salutation: string;
+  body_text: string;
+  signoff_lines: string[];
+  adapt_notes: string;
+  updated_at?: string | null;
+}
+
+export interface LetterTemplatesResponse {
+  precedence_rule: string;
+  categories: string[];
+  placeholders: LetterPlaceholderItem[];
+  items: LetterTemplateItem[];
+}
+
+export interface LetterTemplateCreatePayload {
+  template_id?: string;
+  title: string;
+  category: string;
+  bid_types: string[];
+  enabled?: boolean;
+  sort_order?: number;
+  trigger_hint: string;
+  when_to_skip?: string;
+  salutation?: string;
+  body_text: string;
+  signoff_lines?: string[];
+  adapt_notes?: string;
+}
+
+export interface LetterTemplatePatchPayload {
+  title?: string;
+  category?: string;
+  bid_types?: string[];
+  enabled?: boolean;
+  sort_order?: number;
+  trigger_hint?: string;
+  when_to_skip?: string;
+  salutation?: string;
+  body_text?: string;
+  signoff_lines?: string[];
+  adapt_notes?: string;
+}
+
+export interface LetterTemplateSamplePayload {
+  title: string;
+  salutation?: string;
+  body_text: string;
+  signoff_lines?: string[];
+  company_name?: string;
+}
+
+export interface LetterTemplateExtractResponse {
+  source_filename: string;
+  extraction_summary: string;
+  document_stats: {
+    paragraphs: number;
+    tables: number;
+    truncated_paragraphs?: number;
+  };
+  draft: LetterTemplateCreatePayload;
+}
+
 export interface MaterialSelection {
   pages: number[];
   package_parts: string[];

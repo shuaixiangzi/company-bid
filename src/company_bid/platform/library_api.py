@@ -21,6 +21,7 @@ from .library_m3 import (BatchMaterialStatusRequest, BatchVerifyEntitiesRequest,
                          MaterialGroupRenameRequest, MaterialPatch, MaterialWrite, PackageCardUpdateRequest,
                          PersonnelGroupStatusRequest, ProfileWrite)
 from .uploads import FILE_TYPES, LibraryProblem, stream_upload
+from .letter_templates import LetterTemplateCreate, LetterTemplatePatch, LetterTemplateSampleRequest
 from .writing_habits import WritingHabitCreate, WritingHabitPatch, WritingHabitSampleRequest
 
 
@@ -240,6 +241,66 @@ def install_library_routes(app: FastAPI, library: Library, current_user):
         ) as (incoming, values):
             return await run_in_threadpool(
                 library.extract_writing_habit_from_docx,
+                actor["user_id"],
+                incoming,
+                user_hint=str(values.get("user_hint") or ""),
+            )
+
+    @router.get("/company/letter-templates")
+    def company_letter_templates(
+        enabled_only: bool = Query(default=False),
+        actor: dict = Depends(current_user),
+    ):
+        return library.list_letter_templates(actor["user_id"], enabled_only=enabled_only)
+
+    @router.post("/company/letter-templates", status_code=201)
+    def create_company_letter_template(body: LetterTemplateCreate, actor: dict = Depends(current_user)):
+        return library.create_letter_template(actor["user_id"], body)
+
+    @router.patch("/company/letter-templates/{template_id}")
+    def update_company_letter_template(template_id: str, body: LetterTemplatePatch, actor: dict = Depends(current_user)):
+        return library.update_letter_template(actor["user_id"], template_id, body)
+
+    @router.delete("/company/letter-templates/{template_id}", status_code=204)
+    def delete_company_letter_template(template_id: str, actor: dict = Depends(current_user)):
+        library.delete_letter_template(actor["user_id"], template_id)
+        return Response(status_code=204)
+
+    @router.post("/company/letter-templates/reset-defaults")
+    def reset_company_letter_templates(actor: dict = Depends(current_user)):
+        return library.reset_letter_templates(actor["user_id"])
+
+    @router.post("/company/letter-templates/sample-docx")
+    def preview_letter_template_sample_docx(body: LetterTemplateSampleRequest, actor: dict = Depends(current_user)):
+        content, filename = library.render_letter_template_sample(actor["user_id"], body)
+        return Response(content, media_type=FILE_TYPES["docx"][1], headers={
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, no-store",
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}",
+        })
+
+    @router.get("/company/letter-templates/{template_id}/sample-docx")
+    def download_letter_template_sample_docx(template_id: str, actor: dict = Depends(current_user)):
+        content, filename = library.render_letter_template_sample(actor["user_id"], template_id=template_id)
+        return Response(content, media_type=FILE_TYPES["docx"][1], headers={
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, no-store",
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}",
+        })
+
+    @router.post("/company/letter-templates/extract-from-docx")
+    async def extract_company_letter_template_from_docx(request: Request, actor: dict = Depends(current_user)):
+        from .letter_template_extractor import MAX_LETTER_SNIPPET_BYTES
+
+        await run_in_threadpool(library.require_admin, actor["user_id"])
+        async with stream_upload(
+            request,
+            library.temporary_root,
+            fields=frozenset({"user_hint"}),
+            max_bytes=min(library.max_upload_bytes, MAX_LETTER_SNIPPET_BYTES),
+        ) as (incoming, values):
+            return await run_in_threadpool(
+                library.extract_letter_template_from_docx,
                 actor["user_id"],
                 incoming,
                 user_hint=str(values.get("user_hint") or ""),

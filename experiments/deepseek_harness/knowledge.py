@@ -98,11 +98,14 @@ def tool_specs() -> list[dict]:
           "rotate_cw": _ROTATE_CW, "region": _REGION, "crop": _CROP, "text_offset": _INT, "limit": _POS}, ("evidence_id",)),
         ("bid_company_facts", "列出公司已核档案事实和经办人明确提供的本次项目决定，各项均有来源编号。",
          _PAGING, ()),
-        ("bid_company_archive_summary", "查看冻结公司档案库收录范围、分类数量、全部有效营业执照/资质/体系认证/财务审计清单（core_credentials）、已过期证照提醒（expired_certificates）、业绩和人员统计，以及简短的公司写标习惯能力表（writing_playbook_index，含可用排版积木与习惯简述，供按需选用）。",
+        ("bid_company_archive_summary", "查看冻结公司档案库收录范围、分类数量、全部有效营业执照/资质/体系认证/财务审计清单（core_credentials）、已过期证照提醒（expired_certificates）、业绩和人员统计、公司写标习惯能力表（writing_playbook_index），以及公司常用函件/承诺书模板目录（letter_template_index，仅限招标未给格式或格式自拟时按需选用）。",
          {}, ()),
         ("bid_writing_playbook", "【按需拉取】读取公司已启用的写标习惯卡详细做法、退让条件（招标要求冲突时无条件让位于招标原式）及 draft_write 排版积木示例（如 evidence_card 跨页重复表头卡、image_grid 多列并排粘贴框）。请先看 bid_company_archive_summary 返回的 writing_playbook_index 简表，审清本次招标响应格式后，一次批量传入不冲突的 habit_ids 拉取细则。",
          {"habit_ids": {"type": "array", "maxItems": 20, "items": _STRING,
                         "description": "从 writing_playbook_index 中选出的 habit_id 列表；省略或传 ['all'] 返回全部已启用习惯。"}}, ()),
+        ("bid_company_letter_templates", "【仅限格式自拟·按需拉取】读取公司标准承诺书/声明范本全文与核补要点。凡招标文件已给出原格式的函件严禁调用本工具覆盖；仅当招标要求提交某项承诺书/声明但未给格式或注明“格式自拟”时，从 letter_template_index 选中匹配 template_ids 一次批量拉取作底稿，并逐条核补本次招标特有的年限、主体及专项条款。",
+         {"template_ids": {"type": "array", "maxItems": 15, "items": _STRING,
+                           "description": "从 letter_template_index 中选出的 template_id 列表；省略或传 ['all'] 返回全部已启用模板。"}}, ()),
         ("bid_company_search_performances", "按年份、金额、业主单位、人员岗位和必备证明页检索业绩套包（可按 limit<=20 或 offset 翻页凑满初评+详评所需项数）。涉及指定业主时优先传 owner（多个业主可用空格分隔按任一匹配）。查拟派人员个人业绩时传 person_name 与可选 person_role（如 项目经理/技术负责人/安全员/参与；不传 person_name 则按企业业绩检索，不产生人员提示）。个人业绩结果按三梯队返回：attested_personal（原件载明可直接引用）> claimed_needs_proof（内部认领须在待办提示补业主证明）> unassigned_potential（未登记人员的同类大合同，严禁直接写成已完成个人业绩，仅作待办参考）。若返回 low_confidence=true 说明库内无高相关业绩，禁止强行凑数。",
          {"query": _STRING, "owner": _STRING, "person_name": _STRING, "person_role": _STRING,
           "include_unassigned_candidates": {**_BOOL, "default": True},
@@ -631,6 +634,7 @@ class Knowledge:
             self.ocr = _json_bytes(manifest["ocr"]) if manifest.get("ocr") else []
             self.tender_unpack = _json_bytes(manifest["tender_unpack"]) if manifest.get("tender_unpack") else None
             self.writing_habits = _json_bytes(manifest["writing_habits"]) if manifest.get("writing_habits") else []
+            self.letter_templates = _json_bytes(manifest["letter_templates"]) if manifest.get("letter_templates") else []
             exp_binding = manifest.get("expired_certificates") or manifest.get("expired_credentials")
             raw_exp = _json_bytes(exp_binding) if exp_binding else []
             self.expired_certificates = [item for item in raw_exp if isinstance(item, dict)] if isinstance(raw_exp, list) else []
@@ -1730,6 +1734,26 @@ class Knowledge:
                 "对招标未限定细节的章节，一次批量调用 bid_writing_playbook(habit_ids=[...]) 拉取适用习惯的详细做法与积木示例。"
             ),
         }
+        if self.letter_templates:
+            from company_bid.platform.letter_templates import LETTER_PRECEDENCE_RULE_ZH
+
+            out["letter_template_index"] = {
+                "precedence_rule": LETTER_PRECEDENCE_RULE_ZH,
+                "templates": [
+                    {
+                        "template_id": t["template_id"],
+                        "title": t["title"],
+                        "category": t.get("category", "通用声明"),
+                        "bid_types": t.get("bid_types", ["通用"]),
+                        "trigger_hint": t.get("trigger_hint", ""),
+                    }
+                    for t in self.letter_templates
+                ],
+                "how_to_use": (
+                    "仅限招标文件未提供固定格式或注明“格式自拟”的承诺书/声明章节使用；"
+                    "招标已给原式时严禁使用。匹配时一次批量调用 bid_company_letter_templates(template_ids=[...]) 拉取底稿并逐条核补本次招标特有条款。"
+                ),
+            }
         return out
 
     def _writing_playbook(self, habit_ids=None):
@@ -1749,6 +1773,24 @@ class Knowledge:
         }
         if unknown:
             result["unknown_habit_ids"] = unknown
+        return result
+
+    def _letter_templates(self, template_ids=None):
+        from company_bid.platform.letter_templates import LETTER_PRECEDENCE_RULE_ZH
+
+        by_id = {t["template_id"]: t for t in self.letter_templates}
+        if not template_ids or "all" in template_ids:
+            matched = list(self.letter_templates)
+            unknown = []
+        else:
+            matched = [by_id[tid] for tid in dict.fromkeys(template_ids) if tid in by_id]
+            unknown = [tid for tid in dict.fromkeys(template_ids) if tid not in by_id]
+        result = {
+            "precedence_rule": LETTER_PRECEDENCE_RULE_ZH,
+            "templates": matched,
+        }
+        if unknown:
+            result["unknown_template_ids"] = unknown
         return result
 
     def bind_light_archive_search(self, callback):
@@ -2084,6 +2126,7 @@ def call(name: str, args: dict) -> list[dict]:
                    "bid_company_facts": knowledge._company_facts,
                    "bid_company_archive_summary": knowledge._archive_summary,
                    "bid_writing_playbook": knowledge._writing_playbook,
+                   "bid_company_letter_templates": knowledge._letter_templates,
                    "bid_company_search_performances": knowledge._search_performances,
                    "bid_company_search_personnel": knowledge._search_personnel,
                    "bid_company_check_protected_pricing": knowledge._check_protected_pricing,
