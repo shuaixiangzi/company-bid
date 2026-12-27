@@ -47,6 +47,7 @@ SDK_MAX_ESTIMATED_USD = Decimal("1.00")
 SDK_TECH_L1_MAX_ESTIMATED_USD = Decimal("2.00")
 _SDK_HARD_MAX_USD = Decimal("2.50")
 SDK_MAX_TRANSIENT_FAILURES = 3
+_SDK_SETTLE_RESERVE_SECONDS = 20.0
 _SDK_BOUNDED_STOP_ERRORS = {
     "cost_limit": "SEMI_FINISHED_SDK_BUDGET_EXHAUSTED",
     "call_limit": "SEMI_FINISHED_SDK_CALL_LIMIT",
@@ -142,6 +143,12 @@ def _probe_wps_availability(preview, store_root: Path, run_id: str, *, context_l
 class _PublishLimitSettled(ProviderFailure):
     def __init__(self, summary: dict):
         super().__init__("SEMI_FINISHED_SDK_PUBLISH_LIMIT")
+        self.summary = summary
+
+
+class _TimeLimitDraftSettled(ProviderFailure):
+    def __init__(self, summary: dict):
+        super().__init__("SEMI_FINISHED_TIME_LIMIT")
         self.summary = summary
 
 
@@ -338,8 +345,11 @@ def _sdk_runner(ctx, work, manifest, output, harness, env, budget, guard, deadli
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise ProviderFailure("SEMI_FINISHED_TIME_LIMIT")
+    # Stop the SDK meter before its hard process deadline so a graceful
+    # wall_clock stop can settle the ledger and publish a saved draft.
+    meter_remaining = max(0.0, remaining - _SDK_SETTLE_RESERVE_SECONDS)
     meter = write_json_binding(work, "meter-config.private.json", {
-        "deadline": int((time.time() + remaining) * 1000), "max_calls": budget.max_model_calls,
+        "deadline": int((time.time() + meter_remaining) * 1000), "max_calls": budget.max_model_calls,
         "limit_nanos": int(cost_ceiling * 1_000_000_000), "max_transient_failures": SDK_MAX_TRANSIENT_FAILURES,
         "max_publish_attempts": 3,
         "output": str(output),
@@ -402,13 +412,16 @@ def _sdk_runner(ctx, work, manifest, output, harness, env, budget, guard, deadli
         unknown_calls = int(summary["unknown_usage_calls"])
         ambiguous_transient = int(summary.get("ambiguous_transient_calls", 0))
         transient_retries = int(summary.get("transient_retry_calls", ambiguous_transient))
+        unbilled_transient = int(summary.get("unbilled_transient_calls", 0))
         in_flight = int(summary.get("in_flight_calls", 0))
         unreserved = int(summary.get("unreserved_calls", 0))
         unstarted = int(summary["unstarted_reservations"])
         provider_calls = int(summary["provider_calls"])
         stop_reason = summary.get("budget_stop_reason")
         turn_error = summary.get("turn_error_code")
-        bounds_ok = (not summary["over_reservation"] and not summary.get("ledger_mismatch", False)
+        over_reservation = bool(summary["over_reservation"])
+        ledger_mismatch = bool(summary.get("ledger_mismatch", False))
+        bounds_ok = (not over_reservation and not ledger_mismatch
                      and unstarted == 0 and in_flight == 0 and unreserved == 0
                      and cost.is_finite() and max_admission.is_finite()
                      and 0 <= cost <= max_admission <= cost_ceiling
@@ -417,8 +430,19 @@ def _sdk_runner(ctx, work, manifest, output, harness, env, budget, guard, deadli
                 and unknown_calls == ambiguous_transient
                 and 0 <= ambiguous_transient <= transient_retries <= SDK_MAX_TRANSIENT_FAILURES
                 and not stop_reason)
+        bounded_wall_clock = (stop_reason == "wall_clock" and bounds_ok
+                              and summary["reconciled"] is True
+                              and unknown_calls == 0 and ambiguous_transient == 0
+                              and transient_retries == 0 and unbilled_transient == 0
+                              and in_flight == 0 and unreserved == 0 and unstarted == 0
+                              and not turn_error and provider_calls > 0)
     except (OSError, ValueError, KeyError, TypeError, ArithmeticError):
         summary, bounds_ok, safe, stop_reason, turn_error, provider_calls = {}, False, False, None, None, 0
+        bounded_wall_clock = False
+    if bounded_wall_clock:
+        if quota:
+            quota.db.settle_sdk_budget(ctx.executor.store.claim, cost)
+        raise _TimeLimitDraftSettled(summary)
     if not safe:
         bounded_error = _SDK_BOUNDED_STOP_ERRORS.get(stop_reason) if isinstance(stop_reason, str) else None
         if bounds_ok and bounded_error and summary["reconciled"] is True and unknown_calls == 0 and quota:
@@ -485,6 +509,232 @@ def _cny_money_summary(money: dict, *, ocr_cny: Decimal = Decimal(0)) -> dict:
     }
 
 
+_ROLES_ACCOUNTING_INVALID = "SEMI_FINISHED_TENDER_FILE_ROLES_ACCOUNTING_INVALID"
+_ROLES_MONEY_TOLERANCE = Decimal("0.00000001")
+_ROLES_USD_FIELDS = ("estimated_cost_usd", "known_usage_cost_estimate_usd", "unknown_reserved_usd")
+_ROLES_CNY_FIELDS = ("estimated_cost_cny", "known_usage_cost_cny", "peak_list_cost_cny",
+                     "off_peak_saved_cny", "cache_saved_cny")
+_ROLES_COUNT_FIELDS = ("provider_calls", "known_usage_calls", "unknown_usage_calls",
+                       "peak_calls", "off_peak_calls", "cache_hit_tokens", "cache_miss_tokens", "output_tokens")
+
+
+def _strict_accounting_decimal(value, field: str) -> Decimal:
+    if value is None or isinstance(value, bool):
+        raise ProviderFailure(_ROLES_ACCOUNTING_INVALID)
+    try:
+        parsed = Decimal(str(value))
+    except (ArithmeticError, ValueError, TypeError):
+        raise ProviderFailure(_ROLES_ACCOUNTING_INVALID) from None
+    if not parsed.is_finite() or parsed < 0:
+        raise ProviderFailure(_ROLES_ACCOUNTING_INVALID)
+    return parsed
+
+
+def _strict_accounting_count(value, field: str) -> int:
+    parsed = _strict_accounting_decimal(value, field)
+    if parsed != parsed.to_integral_value():
+        raise ProviderFailure(_ROLES_ACCOUNTING_INVALID)
+    return int(parsed)
+
+
+def _tender_file_roles_accounting(roles_usage) -> dict | None:
+    if roles_usage is None:
+        return None
+    if not isinstance(roles_usage, dict):
+        raise ProviderFailure(_ROLES_ACCOUNTING_INVALID)
+    if not roles_usage:
+        return None
+    if "provider_calls" not in roles_usage:
+        raise ProviderFailure(_ROLES_ACCOUNTING_INVALID)
+    calls = _strict_accounting_count(roles_usage["provider_calls"], "provider_calls")
+    if calls == 0:
+        for field in _ROLES_USD_FIELDS + _ROLES_CNY_FIELDS + ("reserved_upper_usd",):
+            if field in roles_usage and _strict_accounting_decimal(roles_usage[field], field) != 0:
+                raise ProviderFailure(_ROLES_ACCOUNTING_INVALID)
+        for field in _ROLES_COUNT_FIELDS[1:] + ("input_tokens", "total_tokens"):
+            if field in roles_usage and _strict_accounting_count(roles_usage[field], field) != 0:
+                raise ProviderFailure(_ROLES_ACCOUNTING_INVALID)
+        return None
+    for field in ("known_usage_calls", "unknown_usage_calls"):
+        if field not in roles_usage:
+            raise ProviderFailure(_ROLES_ACCOUNTING_INVALID)
+    known = _strict_accounting_count(roles_usage["known_usage_calls"], "known_usage_calls")
+    unknown = _strict_accounting_count(roles_usage["unknown_usage_calls"], "unknown_usage_calls")
+    if known + unknown != calls:
+        raise ProviderFailure(_ROLES_ACCOUNTING_INVALID)
+    for field in _ROLES_USD_FIELDS + _ROLES_CNY_FIELDS:
+        if field not in roles_usage:
+            raise ProviderFailure(_ROLES_ACCOUNTING_INVALID)
+    usd = {field: _strict_accounting_decimal(roles_usage[field], field) for field in _ROLES_USD_FIELDS}
+    cny = {field: _strict_accounting_decimal(roles_usage[field], field) for field in _ROLES_CNY_FIELDS}
+    if abs(usd["known_usage_cost_estimate_usd"] + usd["unknown_reserved_usd"] - usd["estimated_cost_usd"]) > _ROLES_MONEY_TOLERANCE:
+        raise ProviderFailure(_ROLES_ACCOUNTING_INVALID)
+    if known == 0 and usd["known_usage_cost_estimate_usd"] != 0 or unknown == 0 and usd["unknown_reserved_usd"] != 0:
+        raise ProviderFailure(_ROLES_ACCOUNTING_INVALID)
+    if abs(cny["estimated_cost_cny"] + cny["off_peak_saved_cny"] - cny["peak_list_cost_cny"]) > _ROLES_MONEY_TOLERANCE:
+        raise ProviderFailure(_ROLES_ACCOUNTING_INVALID)
+    if cny["known_usage_cost_cny"] > cny["estimated_cost_cny"] + _ROLES_MONEY_TOLERANCE:
+        raise ProviderFailure(_ROLES_ACCOUNTING_INVALID)
+    if unknown == 0 and abs(cny["estimated_cost_cny"] - cny["known_usage_cost_cny"]) > _ROLES_MONEY_TOLERANCE:
+        raise ProviderFailure(_ROLES_ACCOUNTING_INVALID)
+    if known == 0 and cny["known_usage_cost_cny"] != 0:
+        raise ProviderFailure(_ROLES_ACCOUNTING_INVALID)
+    tier_counts = {}
+    for field in ("peak_calls", "off_peak_calls"):
+        if field in roles_usage:
+            tier_counts[field] = _strict_accounting_count(roles_usage[field], field)
+        elif known == 0:
+            tier_counts[field] = 0
+        else:
+            raise ProviderFailure(_ROLES_ACCOUNTING_INVALID)
+    if tier_counts["peak_calls"] + tier_counts["off_peak_calls"] != known:
+        raise ProviderFailure(_ROLES_ACCOUNTING_INVALID)
+    tokens = {}
+    for field in ("cache_hit_tokens", "cache_miss_tokens", "output_tokens"):
+        if field in roles_usage:
+            tokens[field] = _strict_accounting_count(roles_usage[field], field)
+        elif known == 0:
+            tokens[field] = 0
+        else:
+            raise ProviderFailure(_ROLES_ACCOUNTING_INVALID)
+    reserved = usd["estimated_cost_usd"]
+    if "reserved_upper_usd" in roles_usage:
+        reserved = _strict_accounting_decimal(roles_usage["reserved_upper_usd"], "reserved_upper_usd")
+        if reserved + _ROLES_MONEY_TOLERANCE < usd["estimated_cost_usd"]:
+            raise ProviderFailure(_ROLES_ACCOUNTING_INVALID)
+    basis = roles_usage.get("pricing_basis")
+    if basis is not None and not isinstance(basis, str):
+        raise ProviderFailure(_ROLES_ACCOUNTING_INVALID)
+    if not basis:
+        basis = "deepseek_official_cny_with_discounts" if known else (
+            "deepseek_official_cny_zero" if cny["estimated_cost_cny"] == 0 else "legacy_peak_conversion"
+        )
+    source = roles_usage.get("pricing_source")
+    if source is not None and not isinstance(source, str):
+        raise ProviderFailure(_ROLES_ACCOUNTING_INVALID)
+    return {
+        "provider_calls": calls,
+        "known_usage_calls": known,
+        "unknown_usage_calls": unknown,
+        **usd,
+        **cny,
+        **tier_counts,
+        **tokens,
+        "reserved_upper_usd": reserved,
+        "pricing_basis": basis,
+        "pricing_source": source,
+    }
+
+
+def _deduct_tender_file_roles_budget(budget: RunBudget, accounting: dict | None) -> RunBudget:
+    if accounting is None:
+        return budget
+    return RunBudget(
+        max_model_calls=max(0, budget.max_model_calls - accounting["provider_calls"]),
+        max_ocr_pages=budget.max_ocr_pages,
+        max_estimated_usd=max(Decimal(0), budget.max_estimated_usd - accounting["estimated_cost_usd"]),
+        max_execution_seconds=budget.max_execution_seconds,
+    )
+
+
+def _merge_tender_file_roles_money(money: dict, accounting: dict | None) -> dict:
+    if accounting is None:
+        return money
+    merged = dict(money)
+
+    def base_decimal(key: str) -> Decimal:
+        if key not in money or money[key] is None:
+            return Decimal(0)
+        return _strict_accounting_decimal(money[key], key)
+
+    def base_count(key: str) -> int:
+        if key not in money or money[key] is None:
+            return 0
+        return _strict_accounting_count(money[key], key)
+
+    sdk_calls = base_count("provider_calls")
+    sdk_known = base_count("known_usage_calls")
+    sdk_unknown = base_count("unknown_usage_calls")
+    sdk_est_usd = base_decimal("estimated_cost_usd")
+    sdk_known_usd = base_decimal("known_usage_cost_estimate_usd")
+    sdk_unknown_usd = base_decimal("unknown_reserved_usd")
+    if (abs(sdk_known_usd + sdk_unknown_usd - sdk_est_usd) > _ROLES_MONEY_TOLERANCE
+            or sdk_known + sdk_unknown != sdk_calls):
+        raise ProviderFailure(_ROLES_ACCOUNTING_INVALID)
+    if sdk_known == 0 and sdk_known_usd != 0 or sdk_unknown == 0 and sdk_unknown_usd != 0:
+        raise ProviderFailure(_ROLES_ACCOUNTING_INVALID)
+    if "estimated_cost_cny" in money and money["estimated_cost_cny"] is not None:
+        sdk_est_cny = _strict_accounting_decimal(money["estimated_cost_cny"], "estimated_cost_cny")
+        sdk_known_cny = (base_decimal("known_usage_cost_cny") if "known_usage_cost_cny" in money
+                         and money["known_usage_cost_cny"] is not None else sdk_est_cny)
+        sdk_peak_cny = (base_decimal("peak_list_cost_cny") if "peak_list_cost_cny" in money
+                        and money["peak_list_cost_cny"] is not None else sdk_known_cny)
+        sdk_off_saved = (base_decimal("off_peak_saved_cny") if "off_peak_saved_cny" in money
+                         and money["off_peak_saved_cny"] is not None else Decimal(0))
+        sdk_cache_saved = (base_decimal("cache_saved_cny") if "cache_saved_cny" in money
+                           and money["cache_saved_cny"] is not None else Decimal(0))
+        sdk_basis = money.get("pricing_basis") or "deepseek_official_cny_with_discounts"
+        if not isinstance(sdk_basis, str):
+            raise ProviderFailure(_ROLES_ACCOUNTING_INVALID)
+    else:
+        converted_est = legacy_usd_to_peak_cny(sdk_est_usd)
+        converted_known = legacy_usd_to_peak_cny(sdk_known_usd)
+        if converted_est is None or converted_known is None:
+            raise ProviderFailure(_ROLES_ACCOUNTING_INVALID)
+        sdk_est_cny = converted_est
+        sdk_known_cny = converted_known
+        sdk_peak_cny = converted_known
+        sdk_off_saved = sdk_cache_saved = Decimal(0)
+        sdk_basis = "deepseek_official_cny_zero" if sdk_est_cny == 0 else "legacy_peak_conversion"
+    merged["provider_calls"] = sdk_calls + accounting["provider_calls"]
+    merged["known_usage_calls"] = sdk_known + accounting["known_usage_calls"]
+    merged["unknown_usage_calls"] = sdk_unknown + accounting["unknown_usage_calls"]
+    merged["estimated_cost_usd"] = float(sdk_est_usd + accounting["estimated_cost_usd"])
+    merged["known_usage_cost_estimate_usd"] = float(sdk_known_usd + accounting["known_usage_cost_estimate_usd"])
+    merged["unknown_reserved_usd"] = float(sdk_unknown_usd + accounting["unknown_reserved_usd"])
+    merged["estimated_cost_cny"] = float(sdk_est_cny + accounting["estimated_cost_cny"])
+    merged["known_usage_cost_cny"] = float(sdk_known_cny + accounting["known_usage_cost_cny"])
+    merged["peak_list_cost_cny"] = float(sdk_peak_cny + accounting["peak_list_cost_cny"])
+    merged["off_peak_saved_cny"] = float(sdk_off_saved + accounting["off_peak_saved_cny"])
+    merged["cache_saved_cny"] = float(sdk_cache_saved + accounting["cache_saved_cny"])
+    for field in ("peak_calls", "off_peak_calls", "cache_hit_tokens", "cache_miss_tokens", "output_tokens"):
+        merged[field] = base_count(field) + accounting[field]
+    if sdk_basis in ("deepseek_official_cny_zero", "legacy_peak_conversion") and accounting["known_usage_calls"] > 0:
+        merged["pricing_basis"] = "deepseek_official_cny_with_discounts"
+    elif sdk_basis == "deepseek_official_cny_zero" and accounting["estimated_cost_cny"] > 0:
+        merged["pricing_basis"] = accounting["pricing_basis"]
+    else:
+        merged["pricing_basis"] = sdk_basis
+    source = money.get("pricing_source") or accounting.get("pricing_source") or DEEPSEEK_PRICING_SOURCE
+    if not isinstance(source, str):
+        raise ProviderFailure(_ROLES_ACCOUNTING_INVALID)
+    merged["pricing_source"] = source
+    merged["currency"] = "CNY"
+    return merged
+
+
+def _tender_file_roles_stats(accounting: dict | None) -> dict:
+    if accounting is None:
+        return {
+            "tender_file_roles_reserved_upper_usd": "0",
+            "tender_file_roles_provider_calls": 0,
+            "tender_file_roles_known_usage_calls": 0,
+            "tender_file_roles_unknown_usage_calls": 0,
+            "tender_file_roles_estimated_cost_usd": 0.0,
+            "tender_file_roles_known_usage_cost_estimate_usd": 0.0,
+            "tender_file_roles_unknown_reserved_usd": 0.0,
+        }
+    return {
+        "tender_file_roles_reserved_upper_usd": str(accounting["reserved_upper_usd"]),
+        "tender_file_roles_provider_calls": accounting["provider_calls"],
+        "tender_file_roles_known_usage_calls": accounting["known_usage_calls"],
+        "tender_file_roles_unknown_usage_calls": accounting["unknown_usage_calls"],
+        "tender_file_roles_estimated_cost_usd": float(accounting["estimated_cost_usd"]),
+        "tender_file_roles_known_usage_cost_estimate_usd": float(accounting["known_usage_cost_estimate_usd"]),
+        "tender_file_roles_unknown_reserved_usd": float(accounting["unknown_reserved_usd"]),
+    }
+
+
 def _release_guardrail_meta(output: Path, version: str) -> tuple[str, dict | None]:
     receipt = _json(output / "releases" / version / "receipt.json")
     if receipt.get("guardrail_mode") != "degraded_with_warnings":
@@ -498,7 +748,8 @@ def _release_guardrail_meta(output: Path, version: str) -> tuple[str, dict | Non
 
 def _official_release(output: Path, manifest_sha256: str, *, backend: str, refresh_offline=False,
                       host_published_version: str | None = None, allow_degraded: bool = False,
-                      wps_available: bool = True, wps_degraded_reason: str | None = None):
+                      wps_available: bool = True, wps_degraded_reason: str | None = None,
+                      allow_wps_degraded: bool = True):
     releases = output / "releases"
     if not releases.is_dir():
         raise ProviderFailure("SEMI_FINISHED_RELEASE_MISSING")
@@ -556,14 +807,16 @@ def _official_release(output: Path, manifest_sha256: str, *, backend: str, refre
     delivery = {"status": "offline_original", "source_sha256": original, "delivered_sha256": original}
     if backend == "deepseek" or refresh_offline:
         if not wps_available and not _wps_required():
-            delivery = {
-                "status": "wps_offline_degraded",
-                "source_sha256": original,
-                "delivered_sha256": original,
-                "refresh_error_reason": wps_degraded_reason or "wps_unavailable",
-                "toc_refresh_pending": True,
-            }
-            return release.name, docs, delivery
+            if allow_wps_degraded:
+                delivery = {
+                    "status": "wps_offline_degraded",
+                    "source_sha256": original,
+                    "delivered_sha256": original,
+                    "refresh_error_reason": wps_degraded_reason or "wps_unavailable",
+                    "toc_refresh_pending": True,
+                }
+                return release.name, docs, delivery
+            raise RefreshFailure("SEMI_FINISHED_REFRESH_INVALID", wps_degraded_reason or "wps_unavailable")
         preview = _harness_module("preview")
         try:
             refreshed, certificate = preview.certify_delivery(output, release.name)
@@ -571,7 +824,8 @@ def _official_release(output: Path, manifest_sha256: str, *, backend: str, refre
             delivered = sha256(blob).hexdigest()
         except preview.PreviewError as exc:
             if (
-                not _wps_required()
+                allow_wps_degraded
+                and not _wps_required()
                 and hasattr(preview, "is_wps_degradable_reason")
                 and preview.is_wps_degradable_reason(exc.refresh_error_reason)
             ):
@@ -761,6 +1015,41 @@ def _draft_needs_host_publish(output: Path) -> str | None:
     if last_mutation_idx > last_publish_idx:
         return "stale_after_edit"
     return None
+
+
+def _draft_ready_for_timeout_publish(output: Path) -> bool:
+    """Require saved main-document and checklist chapters for timeout recovery."""
+    db_path = output / "draft.sqlite"
+    if not db_path.is_file():
+        return False
+    try:
+        conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
+        try:
+            counts = dict(conn.execute("SELECT role, COUNT(*) FROM chapters GROUP BY role").fetchall())
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
+    return int(counts.get("bid", 0)) > 0 and int(counts.get("issues", 0)) > 0
+
+
+def _try_strict_timeout_publish(
+    ctx, harness: Path, manifest_path: str | None, output: Path, title: str,
+    env: dict, work: Path, guard, deadline: float, *, wps_available: bool,
+    write_scope: str | None = None,
+) -> dict | None:
+    """Publish at most once, strictly, after a verified wall_clock settlement."""
+    if not wps_available or not manifest_path or not _draft_ready_for_timeout_publish(output):
+        return None
+    published = _try_host_publish(
+        ctx, harness, manifest_path, output, title, env, work, guard, deadline,
+        allow_degraded=False, write_scope=write_scope,
+    )
+    if not published or not published.get("version"):
+        return None
+    if published.get("guardrail_mode") == "degraded_with_warnings":
+        return None
+    return published
 
 
 def _last_publish_title(output: Path, fallback: str) -> str:
@@ -977,6 +1266,7 @@ def _run_revise(ctx, data, revise_cfg: dict, backend: str, harness: Path, store,
     env = _environment(harness)
     host_published_version = None
     published_via = "ai_confirmation_revise"
+    timeout_strict_publish = False
     try:
         _copy_sqlite_readonly(parent_db, output / "draft.sqlite")
         parent_manifest_obj = json.loads(parent_manifest.read_bytes().decode("utf-8-sig"))
@@ -1038,6 +1328,16 @@ def _run_revise(ctx, data, revise_cfg: dict, backend: str, harness: Path, store,
             host_published_version = fallback["version"]
             if fallback.get("guardrail_mode") == "degraded_with_warnings":
                 published_via = "degraded_fallback"
+        except _TimeLimitDraftSettled as exc:
+            fallback = _try_strict_timeout_publish(
+                ctx, harness, manifest["path"], output, title, env, work, guard, deadline,
+                wps_available=wps_available, write_scope=write_scope,
+            )
+            if not fallback or not fallback.get("version"):
+                raise ProviderFailure("SEMI_FINISHED_TIME_LIMIT") from None
+            money = exc.summary
+            host_published_version = fallback["version"]
+            timeout_strict_publish = True
 
         if host_published_version is None:
             rescued_ver, rescued_mode = _rescue_unpublished_draft(
@@ -1056,12 +1356,16 @@ def _run_revise(ctx, data, revise_cfg: dict, backend: str, harness: Path, store,
                     else "AI 精准修订与发稿核验已完成，正在刷新 Word 目录与页码…"),
             record_event=True,
         )
-        version, docs, delivery = _official_release(
-            output, manifest["sha256"], backend=backend,
-            host_published_version=host_published_version,
-            allow_degraded=host_published_version is not None and allow_degraded,
-            wps_available=wps_available, wps_degraded_reason=wps_degraded_reason,
-        )
+        release_options = {
+            "backend": backend,
+            "host_published_version": host_published_version,
+            "allow_degraded": host_published_version is not None and allow_degraded and not timeout_strict_publish,
+            "wps_available": wps_available,
+            "wps_degraded_reason": wps_degraded_reason,
+        }
+        if timeout_strict_publish:
+            release_options["allow_wps_degraded"] = False
+        version, docs, delivery = _official_release(output, manifest["sha256"], **release_options)
         guardrail_status, guardrail_warnings = _release_guardrail_meta(output, version)
     except RefreshFailure as exc:
         write_milestone(store.root, ctx.run_id, stage=5, work_id=work_id, phase="failed",
@@ -1148,6 +1452,7 @@ def _run_continue(ctx, data, continue_cfg: dict, backend: str, harness: Path, st
     env = _environment(harness)
     host_published_version = None
     published_via = "ai_draft_continue"
+    timeout_strict_publish = False
     try:
         _copy_sqlite_readonly(parent_db, output / "draft.sqlite")
         manifest_bytes = parent_manifest.read_bytes()
@@ -1208,6 +1513,16 @@ def _run_continue(ctx, data, continue_cfg: dict, backend: str, harness: Path, st
             host_published_version = fallback["version"]
             if fallback.get("guardrail_mode") == "degraded_with_warnings":
                 published_via = "degraded_fallback"
+        except _TimeLimitDraftSettled as exc:
+            fallback = _try_strict_timeout_publish(
+                ctx, harness, str(child_manifest), output, title, env, work, guard, deadline,
+                wps_available=wps_available, write_scope=write_scope,
+            )
+            if not fallback or not fallback.get("version"):
+                raise ProviderFailure("SEMI_FINISHED_TIME_LIMIT") from None
+            money = exc.summary
+            host_published_version = fallback["version"]
+            timeout_strict_publish = True
 
         if host_published_version is None:
             rescued_ver, rescued_mode = _rescue_unpublished_draft(
@@ -1226,12 +1541,16 @@ def _run_continue(ctx, data, continue_cfg: dict, backend: str, harness: Path, st
                     else "断点续写与发稿核验已完成，正在刷新 Word 目录与页码…"),
             record_event=True,
         )
-        version, docs, delivery = _official_release(
-            output, manifest_sha, backend=backend,
-            host_published_version=host_published_version,
-            allow_degraded=host_published_version is not None and allow_degraded,
-            wps_available=wps_available, wps_degraded_reason=wps_degraded_reason,
-        )
+        release_options = {
+            "backend": backend,
+            "host_published_version": host_published_version,
+            "allow_degraded": host_published_version is not None and allow_degraded and not timeout_strict_publish,
+            "wps_available": wps_available,
+            "wps_degraded_reason": wps_degraded_reason,
+        }
+        if timeout_strict_publish:
+            release_options["allow_wps_degraded"] = False
+        version, docs, delivery = _official_release(output, manifest_sha, **release_options)
         guardrail_status, guardrail_warnings = _release_guardrail_meta(output, version)
     except RefreshFailure as exc:
         write_milestone(store.root, ctx.run_id, stage=5, work_id=work_id, phase="failed",
@@ -1371,6 +1690,9 @@ def run_semi_finished(ctx, data) -> dict:
         manifest, title, ocr = freeze_inputs(ctx, data, work, guard, backend=backend, credential=_ocr_credential,
                                              on_progress=_on_ocr_progress)
         ocr_reserved = ocr_run_reserve(ctx) if backend == "deepseek" else Decimal(0)
+
+        roles_accounting = _tender_file_roles_accounting(ocr.get("tender_file_roles_usage"))
+        budget = _deduct_tender_file_roles_budget(budget, roles_accounting)
         scan_total = ocr["ocr_read_pages"]
         coverage = (f"原生可读 {ocr['native_text_pages']} 页，其中 {ocr['pua_symbol_pages']} 页有符号待核，"
                     f"扫描页已识别 {scan_total} 页，空白 {ocr['blank_pages']} 页")
@@ -1397,6 +1719,7 @@ def run_semi_finished(ctx, data) -> dict:
         )
         host_published_version = None
         published_via = "strict"
+        timeout_strict_publish = False
         if backend == "deepseek":
             guard()
             sdk_deadline = min(deadline, time.monotonic() + _sdk_time_limit_seconds(write_scope))
@@ -1444,6 +1767,16 @@ def run_semi_finished(ctx, data) -> dict:
                 money = exc.summary
                 host_published_version = fallback["version"]
                 published_via = "degraded_fallback" if fallback.get("guardrail_mode") == "degraded_with_warnings" else "strict"
+            except _TimeLimitDraftSettled as exc:
+                fallback = _try_strict_timeout_publish(
+                    ctx, harness, manifest.get("path"), output, title, env, work, guard, deadline,
+                    wps_available=wps_available, write_scope=write_scope,
+                )
+                if not fallback or not fallback.get("version"):
+                    raise ProviderFailure("SEMI_FINISHED_TIME_LIMIT") from None
+                money = exc.summary
+                host_published_version = fallback["version"]
+                timeout_strict_publish = True
             if host_published_version is None:
                 rescued_ver, rescued_mode = _rescue_unpublished_draft(
                     ctx, harness, manifest.get("path"), output, title, env, work, store, work_id, guard, deadline,
@@ -1476,12 +1809,16 @@ def run_semi_finished(ctx, data) -> dict:
         if backend == "offline" and ocr.get("main_tender_format") == "docx":
             version, docs, delivery = _official_release(output, manifest["sha256"], backend=backend, refresh_offline=True)
         else:
-            version, docs, delivery = _official_release(
-                output, manifest["sha256"], backend=backend,
-                host_published_version=host_published_version,
-                allow_degraded=host_published_version is not None,
-                wps_available=wps_available, wps_degraded_reason=wps_degraded_reason,
-            )
+            release_options = {
+                "backend": backend,
+                "host_published_version": host_published_version,
+                "allow_degraded": host_published_version is not None and not timeout_strict_publish,
+                "wps_available": wps_available,
+                "wps_degraded_reason": wps_degraded_reason,
+            }
+            if timeout_strict_publish:
+                release_options["allow_wps_degraded"] = False
+            version, docs, delivery = _official_release(output, manifest["sha256"], **release_options)
         guardrail_status, guardrail_warnings = _release_guardrail_meta(output, version)
     except RefreshFailure as exc:
         write_milestone(store.root, ctx.run_id, stage=5, work_id=work_id, phase="failed",
@@ -1498,16 +1835,18 @@ def run_semi_finished(ctx, data) -> dict:
                  "tender_xlsx_sheets_read": native_counts["tender_xlsx_sheets_total"]} if backend == "offline" else None),
     )
     ocr_fee_cny = PAGE_PRICE_CNY * ocr["ocr_calls"]
+    merged_money = _merge_tender_file_roles_money(money, roles_accounting)
     stats = {"backend": backend, "version": version, "guardrail_status": guardrail_status, "bid_delivery": delivery,
              "published_via": published_via, "write_scope": write_scope,
              **ocr, "ocr_reserved_upper_usd": str(ocr_reserved),
+             **_tender_file_roles_stats(roles_accounting),
              "ocr_page_fee_estimate_cny": str(ocr_fee_cny), "claim_review_calls": 0,
              "unread_supplement_count": len(_json(Path(manifest["path"]))["unread_supplements"]),
              "elapsed_seconds": round(time.monotonic() - started, 3),
              "priority_counts": priority_counts(docs["issues_docx"]),
-             **{key: money[key] for key in ("provider_calls", "known_usage_calls", "unknown_usage_calls",
-                                             "estimated_cost_usd", "known_usage_cost_estimate_usd", "unknown_reserved_usd")},
-             **_cny_money_summary(money, ocr_cny=ocr_fee_cny)}
+             **{key: merged_money[key] for key in ("provider_calls", "known_usage_calls", "unknown_usage_calls",
+                                                    "estimated_cost_usd", "known_usage_cost_estimate_usd", "unknown_reserved_usd")},
+             **_cny_money_summary(merged_money, ocr_cny=ocr_fee_cny)}
     if guardrail_warnings is not None:
         stats["guardrail_warnings"] = guardrail_warnings
     selected_habits: list[str] = []

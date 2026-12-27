@@ -193,7 +193,7 @@ def _historical_ocr_location(store, snapshot):
 
 
 def _failure_costs(db, store, actor_id, row, snapshot, progress):
-    sdk, calls = db.semi_finished_cost_records(actor_id, row["project_id"], row["run_id"])
+    sdk, calls, model_calls = db.semi_finished_cost_records(actor_id, row["project_id"], row["run_id"])
     captures = {(attempt["attempt_id"], c["name"]): c for node in snapshot["nodes"] if node["key"] == "SEMI_FINISHED"
                 for attempt in node["attempts"] for c in attempt.get("captures", [])
                 if c["status"] == "captured" and c["name"].startswith("response-")}
@@ -212,6 +212,12 @@ def _failure_costs(db, store, actor_id, row, snapshot, progress):
     model = sdk["settled_usd"] if sdk else 0
     if not sdk and (progress or {}).get("counts", {}).get("model_calls"):
         model = None
+    classified = None
+    if model_calls:
+        if all(call["settlement_status"] == "known_usage_cost_estimate"
+               and call["known_usage_cost_estimate_usd"] is not None for call in model_calls):
+            classified = sum((Decimal(str(call["known_usage_cost_estimate_usd"])) for call in model_calls), Decimal(0))
+        model = None if model is None or classified is None else model + classified
     recalc = recalculate_run_cny(store.root, row["run_id"], snapshot)
     ocr_reserved_cny = OCR_PAGE_PRICE_CNY * len(calls)
     if recalc is not None and model is not None:
@@ -222,6 +228,11 @@ def _failure_costs(db, store, actor_id, row, snapshot, progress):
         peak_calls = recalc["peak_calls"]
         off_peak_calls = recalc["off_peak_calls"]
         pricing_basis = recalc["pricing_basis"]
+        if model_calls:
+            classified_cny = legacy_usd_to_peak_cny(classified) or Decimal(0)
+            model_cny += classified_cny
+            model_peak_cny += classified_cny
+            pricing_basis += "+classification_legacy_peak_conversion"
     elif model is not None:
         model_cny = legacy_usd_to_peak_cny(model) or Decimal(0)
         model_peak_cny = model_cny
@@ -229,6 +240,8 @@ def _failure_costs(db, store, actor_id, row, snapshot, progress):
         cache_saved_cny = Decimal(0)
         peak_calls = off_peak_calls = 0
         pricing_basis = "deepseek_official_cny_zero" if model_cny == 0 else "legacy_peak_conversion"
+        if model_calls:
+            pricing_basis += "+classification_legacy_peak_conversion"
     else:
         model_cny = model_peak_cny = off_peak_saved_cny = cache_saved_cny = None
         peak_calls = off_peak_calls = 0

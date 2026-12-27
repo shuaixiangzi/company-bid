@@ -10,15 +10,16 @@ import re
 import unicodedata
 
 
-GUARDRAIL_VERSION = "semi-finished-guardrail.v12"
+GUARDRAIL_VERSION = "semi-finished-guardrail.v13"
 
-# Only true structural, rendering, and evidence-integrity invariants hard-block publication.
-# All semantic/regex heuristics are soft_high_risk (P0-pinned in degraded delivery) or soft_warning,
-# so a regex false positive can never discard a completed bid draft.
+# Structural, rendering, evidence-integrity, and explicit unauthorized final claims/overreach
+# hard-block publication. Ordinary navigation/semantic heuristics remain soft_high_risk
+# (P0-pinned in degraded delivery) or soft_warning.
 STRUCTURAL_HARD_RULES = frozenset({
     "tender_source_unavailable",
     "unknown_evidence",
     "docx_source_table_invalid",
+    "pdf_source_table_invalid",
     "docx_source_section_invalid",
     "toc_required",
     "dangling_pageref",
@@ -27,6 +28,7 @@ STRUCTURAL_HARD_RULES = frozenset({
 })
 
 SOFT_HIGH_RISK_RULES = frozenset({
+    "unmatched_p0_todo_anchor",
     "missing_native_docx_response_form",
     "native_response_form_replaced",
     "missing_issued_form_signature",
@@ -36,15 +38,12 @@ SOFT_HIGH_RISK_RULES = frozenset({
     "archive_credential_falsely_reported_missing",
     "tech_l1_missing_spec_response_table",
     "tech_l1_unverified_full_compliance",
+    "missing_p0_in_checklist",
     # Downgraded from hard: still surfaced on 1st publish & pinned as P0 high-risk in degraded delivery.
     "missing_mandatory_fixed_amount",
-    "overreach_qualification",
-    "overreach_score",
-    "overreach_self_score_cell",
-    "overreach_qual_status_cell",
-    "unapproved_identity",
-    "unapproved_delivery_commitment",
-    "unverified_current_credit",
+    # Explicit unauthorized claims/overreach (qualification, scores, identity, delivery
+    # commitments, quotes, current credit) are intentionally NOT listed here: they are
+    # non-degradable hard blocks.
 })
 SOFT_WARNING_RULES = frozenset({
     "missing_evaluation_index_table",
@@ -136,9 +135,151 @@ _MANUAL_TAG = re.compile(
 )
 
 
+_TODO_LEVEL_NUMBER_RE = re.compile(
+    r"(?<![A-Za-z0-9])P(?P<priority>[0-3])\s*(?:[-－—–]\s*#?|#)\s*(?P<number>\d{1,3})(?!\d)",
+    re.I,
+)
+_TODO_BARE_NUMBER_RE = re.compile(r"(?<![A-Za-z0-9#])#\s*(?P<number>\d{1,3})(?!\d)")
+_TODO_SEQ_HEADER_TOKENS = frozenset({"#", "序", "序号", "编号", "条号", "项号", "no", "no."})
+
+
+def _todo_level_numbers(text: str) -> tuple[set[tuple[str, int]], set[int]]:
+    """Return exact (priority, number) references plus unqualified #N anchors."""
+    normalized = _norm(text)
+    explicit: set[tuple[str, int]] = set()
+    spans: list[tuple[int, int]] = []
+    for match in _TODO_LEVEL_NUMBER_RE.finditer(normalized):
+        explicit.add((f"P{match['priority']}", int(match["number"])))
+        spans.append(match.span())
+    generic: set[int] = set()
+    for match in _TODO_BARE_NUMBER_RE.finditer(normalized):
+        if any(start <= match.start() < end for start, end in spans):
+            continue
+        generic.add(int(match["number"]))
+    return explicit, generic
+
+
+_TODO_CLAUSE_SEPARATORS = "\n\r。；;！？!?"
+_EXPLANATION_SCAFFOLD_RE = re.compile(
+    r"(?:表下说明|说明|备注|注意|注|待办|事项|如下|以下|详见|参见|见|对应|编号|序号|清单|附表|(?i:P[0-3](?!\d)))"
+)
+_EXPLANATION_PUNCT_RE = re.compile(
+    r"[\s\u3000()（）\[\]【】{}｛｝<>《》#\-—–_=~·.,，。;；:：、/\\|！？!?\"'“”‘’]+"
+)
+
+
+def _segment_has_todo_explanation(segment: str) -> bool:
+    cleaned = _TODO_LEVEL_NUMBER_RE.sub(" ", segment)
+    cleaned = _TODO_BARE_NUMBER_RE.sub(" ", cleaned)
+    cleaned = _EXPLANATION_SCAFFOLD_RE.sub(" ", cleaned)
+    cleaned = _EXPLANATION_PUNCT_RE.sub("", cleaned)
+    return bool(cleaned)
+
+
+def _todo_explanation_after(text: str, end: int, stops: list[int]) -> bool:
+    limit = len(text)
+    for pos in stops:
+        if pos >= end:
+            limit = min(limit, pos)
+            break
+    for char in _TODO_CLAUSE_SEPARATORS:
+        pos = text.find(char, end)
+        if pos != -1:
+            limit = min(limit, pos)
+    return _segment_has_todo_explanation(text[end:max(end, limit)])
+
+
+def _explained_todo_level_numbers(text: str):
+    """Return explicit/generic todo references that carry an actual explanation."""
+    normalized = _norm(text)
+    explicit_matches = list(_TODO_LEVEL_NUMBER_RE.finditer(normalized))
+    generic_matches = list(_TODO_BARE_NUMBER_RE.finditer(normalized))
+    explicit_spans = [match.span() for match in explicit_matches]
+    marker_spans = [(marker.start(), marker.end(), marker["priority"])
+                    for marker in TODO_MARKER_RE.finditer(normalized)]
+    stops = sorted([match.start() for match in explicit_matches] + [match.start() for match in generic_matches])
+    explicit: set[tuple[str, int]] = set()
+    for match in explicit_matches:
+        if _todo_explanation_after(normalized, match.end(), stops):
+            explicit.add((f"P{match['priority']}", int(match["number"])))
+    generic_any: set[int] = set()
+    generic_by_priority: set[tuple[str, int]] = set()
+    for match in generic_matches:
+        if any(start <= match.start() < end for start, end in explicit_spans):
+            continue
+        number = int(match["number"])
+        marker = next((span for span in marker_spans
+                       if span[0] <= match.start() < span[1]), None)
+        if marker is not None:
+            start, end, priority = marker
+            if _segment_has_todo_explanation(normalized[start:end]):
+                generic_by_priority.add((priority, number))
+        elif _todo_explanation_after(normalized, match.end(), stops):
+            generic_any.add(number)
+    return explicit, generic_any, generic_by_priority
+
+
+def _issue_table_level_numbers(docs) -> set[tuple[str, int]]:
+    """Collect checklist table row numbers scoped by the current P0-P3 section."""
+    entries: set[tuple[str, int]] = set()
+    for _key, blocks in docs.get("issues", []):
+        current: str | None = None
+        current_level = 0
+        for block in blocks:
+            if not isinstance(block, dict):
+                continue
+            kind = block.get("type")
+            if kind in {"heading", "title"}:
+                text = _norm(block.get("text"))
+                match = re.search(r"(?<![A-Za-z0-9])P([0-3])(?![A-Za-z0-9])", text)
+                level = block.get("level", 1)
+                level = level if isinstance(level, int) else 1
+                if match and len(text) < 80:
+                    current = f"P{match[1]}"
+                    current_level = level
+                elif current is not None and level > current_level:
+                    continue
+                else:
+                    current = None
+                    current_level = 0
+                continue
+            if kind != "table" or current is None:
+                continue
+            rows = block.get("rows") or []
+            if len(rows) < 2:
+                continue
+            headers = [_norm(str(c) if c is not None else "") for c in rows[0]]
+            seq_idx = next((idx for idx, header in enumerate(headers)
+                            if header.strip().lower() in _TODO_SEQ_HEADER_TOKENS
+                            or header.strip().startswith(("序号", "编号"))), None)
+            if seq_idx is None:
+                continue
+            for row in rows[1:]:
+                cells = [_norm(str(c) if c is not None else "").strip() for c in row]
+                if seq_idx >= len(cells) or not any(cells):
+                    continue
+                if not _segment_has_todo_explanation(
+                        " ".join(cell for idx, cell in enumerate(cells) if idx != seq_idx)):
+                    continue
+                code = cells[seq_idx]
+                explicit_match = _TODO_LEVEL_NUMBER_RE.fullmatch(code)
+                if explicit_match:
+                    entries.add((f"P{explicit_match['priority']}", int(explicit_match["number"])))
+                    continue
+                digits_match = re.fullmatch(r"#?\s*(\d{1,3})[.、)）]?", code)
+                if digits_match:
+                    entries.add((current, int(digits_match[1])))
+    return entries
+
+
+def _todo_anchor_number(anchor: str) -> int | None:
+    match = re.fullmatch(r"#?(\d{1,3})", anchor.strip())
+    return int(match[1]) if match else None
+
+
 def _check_todo_markers(docs, findings):
     counts = dict.fromkeys(("P0", "P1", "P2", "P3"), 0)
-    chapter_anchors: dict[str, set[str]] = {}
+    chapter_anchors: dict[str, list[tuple[str, str]]] = {}
     chapter_non_cell_text: dict[str, list[str]] = {}
     for doc, key, loc, raw, ctx in _iter_doc_texts(docs):
         if doc not in {"bid", "issues"}:
@@ -151,22 +292,40 @@ def _check_todo_markers(docs, findings):
                 if doc == "bid":
                     counts[valid["priority"]] += 1
                     if valid.group("anchor"):
-                        chapter_anchors.setdefault(key, set()).add(valid.group("anchor"))
+                        chapter_anchors.setdefault(key, []).append((valid["priority"], valid.group("anchor")))
+                    # anchor_with_body (e.g. 【待办-P1-#1：说明】) carries its explanation inline.
             else:
                 findings.append({"doc": doc, "key": key, "location": loc, "rule": "nonstandard_todo_marker",
                                  "matched": tag[0], "issue": f"人工处理标签 {tag[0]} 缺少规范优先级或事项。",
                                  "action": "改用【待办-P0：事项】至【待办-P3：事项】（表格窄格可用【待办-P1-#1】并在表下注明 #1 说明）。"})
     issues = docs.get("issues", [])
-    notice = " ".join(text for _, _, _, text, _ in _iter_doc_texts({"issues": issues}))
+    issue_texts = [text for _, _, _, text, _ in _iter_doc_texts({"issues": issues})]
+    notice = " ".join(issue_texts)
+    issues_explicit, _issues_generic_any, issues_generic_by = _explained_todo_level_numbers("\n".join(issue_texts))
+    issues_table_entries = _issue_table_level_numbers(docs)
     for key, anchors_used in chapter_anchors.items():
-        haystack = "\n".join(chapter_non_cell_text.get(key, [])) + "\n" + notice
-        for anc in sorted(anchors_used):
-            if anc not in haystack:
+        chapter_explicit, chapter_generic, chapter_generic_by = _explained_todo_level_numbers(
+            "\n".join(chapter_non_cell_text.get(key, [])))
+        for priority, anc in sorted(set(anchors_used), key=lambda item: (item[0], _todo_anchor_number(item[1]) or 0, item[1])):
+            number = _todo_anchor_number(anc)
+            if number is None:
+                continue
+            matched = (
+                (priority, number) in chapter_explicit
+                or (priority, number) in issues_explicit
+                or (priority, number) in issues_table_entries
+                or number in chapter_generic
+                or (priority, number) in chapter_generic_by
+                or (priority, number) in issues_generic_by
+            )
+            if not matched:
+                label = f"{priority}-{anc}"
                 findings.append({
-                    "doc": "bid", "key": key, "location": "table_footer", "rule": "nonstandard_todo_marker",
+                    "doc": "bid", "key": key, "location": "table_footer",
+                    "rule": "unmatched_p0_todo_anchor" if priority == "P0" else "nonstandard_todo_marker",
                     "matched": anc,
-                    "issue": f"表格中使用了短待办锚号 {anc}，但表下说明和待办清单均未找到 {anc} 对应的具体事项说明。",
-                    "action": f"在表格紧下方补充包含 {anc} 的【待办-P…：{anc} 具体核填要求】说明段，并同步写入《待办与风险清单》。",
+                    "issue": f"表格中使用了短待办锚号 {anc}（{label}），但表下说明、正文带说明待办或待办清单中均未找到 {label} 对应的具体事项说明。",
+                    "action": f"在表格紧下方补充包含 {anc} 的【待办-P…：{anc} 具体核填要求】说明段，并在《待办与风险清单》{priority} 清单中写入对应编号事项。",
                 })
     wording = re.sub(r"\s+", "", _norm(notice)).casefold()
     if not all(term in wording for term in ("【待办-p", "ctrl+f", "清理至0处")):
@@ -233,7 +392,8 @@ _PENDING_SCORE_CELL_RE = re.compile(
     TODO_MARKER_RE.pattern + r"|待核算|待经办|待定|待决策|待补|待编|待报价|待确认|待评委|不预估|不计分|暂不计|暂缓|留空|0\s*分?[（(]待|^\s*[-—/]*\s*$"
 )
 _BARE_SCORE_CLAIM_RE = re.compile(
-    r"^\s*\d+(?:\.\d+)?\s*(?:分)?\s*(?:[（(](?:满分|上限|待核实|目标)[^）)]*[）)])?\s*$"
+    r"^\s*(?:(?:自评|自我评分|预估得分|预估|拟得分|拟得|预计得分|得分|评分|分值|合计)\s*[:：]?\s*)?"
+    r"\d+(?:\.\d+)?\s*(?:分)?\s*(?:[（(](?:满分|上限|待核实|目标)[^）)]*[）)])?\s*$"
     r"|(?:约|预计|稳妥)\s*\d+(?:\.\d+)?\s*分"
     r"|\d+\s*分目标"
     r"|^\s*已承诺\s*$"
@@ -404,20 +564,15 @@ def _table_date_label(ctx: dict, loaded_knowledge) -> re.Match | None:
         if loaded_knowledge is None:
             return None
         block = ctx["block"]
-        try:
-            locator = {"source_id": block["source_id"]} if "source_id" in block else {}
-            rows = loaded_knowledge.tender_table(block["page"], block["table"], **locator)["rows"]
-        except (KeyError, ValueError):
-            # Rendering already rejects invalid frozen table references.
+        effective = _effective_source_table(loaded_knowledge, block)
+        if effective is None:
             return None
+        rows = effective["rows"]
         row_index = ctx["row_index"] - 1
         if not (0 <= row_index < len(rows) and 0 <= col < len(rows[row_index])):
             return None
         row, headers = list(rows[row_index]), rows[0]
-        original = row[col]
-        for r, c, value in block["fills"]:
-            if r == row_index and 0 <= c < len(row):
-                row[c] = value
+        original = effective["original"][row_index][col]
     left = next((cell for cell in reversed(row[:col]) if _norm(cell)), "")
     header = headers[col] if ctx["row_index"] > 1 and col < len(headers) else ""
     return _cover_date_label(original) or _cover_date_label(left) or _cover_date_label(header)
@@ -462,7 +617,71 @@ def _has_negation_before(text: str, start: int) -> bool:
     return bool(_NEGATION_PREFIX_RE.search(window))
 
 
-def _iter_doc_texts(docs: dict[str, list[tuple[str, list[dict]]]]):
+def _original_source_text(ctx: dict) -> str:
+    value = ctx.get("source_original")
+    return _norm(value) if isinstance(value, str) and value.strip() else ""
+
+
+def _match_is_original(matched: str, ctx: dict) -> bool:
+    """True when a matched phrase is unchanged wording from the frozen original/template."""
+    original = ctx.get("source_original")
+    if not isinstance(original, str) or not original.strip():
+        return False
+    needle = _norm(matched)
+    if not needle:
+        return False
+    haystack = _norm(original)
+    return needle in haystack or _compact(needle) in _compact(haystack)
+
+
+def _effective_source_table(loaded_knowledge, block):
+    """Reconstruct effective rows with fills, cell_edits and append_rows applied."""
+    if loaded_knowledge is None or not isinstance(block, dict) or block.get("type") != "source_table":
+        return None
+    try:
+        native = _read_source_table(loaded_knowledge, block)
+        raw_rows = native.get("rows") or []
+        rows = [["" if cell is None else str(cell) for cell in row] for row in raw_rows]
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+        return None
+    original = [list(row) for row in rows]
+    modified: dict[tuple[int, int], str] = {}
+    edited: set[tuple[int, int]] = set()
+
+    def touch(r: int, c: int) -> None:
+        if (r, c) not in modified:
+            modified[(r, c)] = original[r][c]
+
+    for fill in block.get("fills", []) or []:
+        if isinstance(fill, (list, tuple)) and len(fill) == 3:
+            r, c, value = fill
+            if type(r) is int and type(c) is int and 0 <= r < len(rows) and 0 <= c < len(rows[r]):
+                touch(r, c)
+                rows[r][c] = "" if value is None else str(value)
+    for edit in block.get("cell_edits", []) or []:
+        if isinstance(edit, (list, tuple)) and len(edit) == 4:
+            r, c, before, after = edit
+            if type(r) is not int or type(c) is not int:
+                continue
+            if not (0 <= r < len(rows) and 0 <= c < len(rows[r])):
+                continue
+            cur = rows[r][c].replace("\r\n", "\n")
+            replacement = "" if after is None else str(after).replace("\r\n", "\n")
+            if isinstance(before, str) and before:
+                needle = before.replace("\r\n", "\n")
+                if needle in cur:
+                    cur = cur.replace(needle, replacement, 1)
+            touch(r, c)
+            edited.add((r, c))
+            rows[r][c] = cur
+    appended: list[tuple[int, list[str]]] = []
+    for a_idx, extra_row in enumerate(block.get("append_rows", []) or [], 1):
+        if isinstance(extra_row, list):
+            appended.append((a_idx, ["" if c is None else str(c) for c in extra_row]))
+    return {"rows": rows, "original": original, "modified": modified, "edited": edited, "appended": appended}
+
+
+def _iter_doc_texts(docs: dict[str, list[tuple[str, list[dict]]]], loaded_knowledge=None):
     """Yield (doc, key, location, text, context) for every text paragraph and table cell."""
     for doc, chapters in docs.items():
         for key, blocks in chapters:
@@ -510,6 +729,33 @@ def _iter_doc_texts(docs: dict[str, list[tuple[str, list[dict]]]]):
                                 "row": row,
                             }
                 elif btype == "source_table":
+                    effective = _effective_source_table(loaded_knowledge, block)
+                    if effective is not None:
+                        rows = effective["rows"]
+                        headers = rows[0] if rows else []
+                        for (r0, c0), original_text in sorted(effective["modified"].items()):
+                            marker = "cell_edit" if (r0, c0) in effective["edited"] else "fill"
+                            yield doc, key, f"block:{b_idx}:{marker}:{r0 + 1}:{c0 + 1}", rows[r0][c0] or "", {
+                                "type": "source_fill",
+                                "block": block,
+                                "row_index": r0 + 1,
+                                "col_index": c0 + 1,
+                                "row": rows[r0],
+                                "headers": headers,
+                                "source_original": original_text,
+                            }
+                        for a_idx, a_row in effective["appended"]:
+                            for c_idx, val in enumerate(a_row, 1):
+                                yield doc, key, f"block:{b_idx}:append:{a_idx}:col:{c_idx}", val or "", {
+                                    "type": "source_fill",
+                                    "block": block,
+                                    "row_index": len(rows) + a_idx,
+                                    "col_index": c_idx,
+                                    "row": a_row,
+                                    "headers": headers,
+                                    "source_original": "",
+                                }
+                        continue
                     for fill in block.get("fills", []):
                         if len(fill) == 3:
                             r0, c0, val = fill
@@ -538,14 +784,52 @@ def _iter_doc_texts(docs: dict[str, list[tuple[str, list[dict]]]]):
                                     "col_index": c_idx,
                                 }
                 elif btype == "source_section":
-                    for e_idx, edit in enumerate(block.get("edits", []), 1):
-                        if isinstance(edit, list) and len(edit) in {2, 3}:
-                            after = edit[-1]
-                            if isinstance(after, str):
-                                yield doc, key, f"block:{b_idx}:edit:{e_idx}", after, {
-                                    "type": "source_section_edit",
-                                    "block": block,
-                                }
+                    rendered_ok = False
+                    if loaded_knowledge is not None:
+                        try:
+                            if __package__:
+                                from . import draft
+                            else:
+                                import draft
+                            source_id = block.get("source_id")
+                            sec_info = loaded_knowledge.docx_section_blocks(
+                                source_id, block.get("start_block"), block.get("end_block"))
+                            docx_bytes = loaded_knowledge.tender_docx_bytes(source_id)
+                            rendered = draft.rendered_form_paragraph_texts(
+                                block, docx_bytes=docx_bytes, section_info=sec_info)
+                            rendered_list = list(rendered) if rendered is not None and not isinstance(rendered, str) else []
+                            try:
+                                original = draft.rendered_form_paragraph_texts(
+                                    {**block, "edits": []}, docx_bytes=docx_bytes, section_info=sec_info)
+                                original_list = list(original) if original is not None and not isinstance(original, str) else []
+                            except Exception:
+                                original_list = []
+                            if rendered_list:
+                                for p_idx, text in enumerate(rendered_list, 1):
+                                    if not isinstance(text, str):
+                                        continue
+                                    original_text = (
+                                        original_list[p_idx - 1]
+                                        if p_idx - 1 < len(original_list) and isinstance(original_list[p_idx - 1], str)
+                                        else ""
+                                    )
+                                    yield doc, key, f"block:{b_idx}:section:paragraph:{p_idx}", text, {
+                                        "type": "source_section_paragraph",
+                                        "block": block,
+                                        "source_original": original_text,
+                                    }
+                                rendered_ok = True
+                        except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+                            rendered_ok = False
+                    if not rendered_ok:
+                        for e_idx, edit in enumerate(block.get("edits", []), 1):
+                            if isinstance(edit, list) and len(edit) in {2, 3}:
+                                after = edit[-1]
+                                if isinstance(after, str):
+                                    yield doc, key, f"block:{b_idx}:edit:{e_idx}", after, {
+                                        "type": "source_section_edit",
+                                        "block": block,
+                                    }
 
 
 def _visible_text(text):
@@ -1049,15 +1333,12 @@ def _commitment_clause_lines(block, loaded_knowledge):
     if block["type"] == "table":
         return ["\t".join(row) for row in block["rows"]]
     if block["type"] == "source_table" and loaded_knowledge is not None:
-        try:
-            rows = [list(row) for row in _read_source_table(loaded_knowledge, block)["rows"]]
-            for row, column, value in block.get("fills", []):
-                rows[row][column] = value
-            for extra_row in block.get("append_rows", []):
-                if isinstance(extra_row, list):
-                    rows.append([str(c or "") for c in extra_row])
-        except (AttributeError, IndexError, KeyError, ValueError):
+        effective = _effective_source_table(loaded_knowledge, block)
+        if effective is None:
             return []  # Rendering handles invalid table references.
+        rows = [list(row) for row in effective["rows"]]
+        for _a_idx, extra_row in effective["appended"]:
+            rows.append(list(extra_row))
         return ["\t".join(row) for row in rows]
     if block["type"] == "source_section" and loaded_knowledge is not None:
         try:
@@ -1221,11 +1502,19 @@ def _check_template_parentheses(docs: dict, findings: list[dict]):
 
 
 def _docx_fill_context(ctx, loaded_knowledge):
-    if ctx.get("type") != "source_fill" or "block" not in ctx["block"] or loaded_knowledge is None:
+    if ctx.get("type") != "source_fill" or loaded_knowledge is None:
+        return ctx
+    block = ctx.get("block")
+    if not isinstance(block, dict) or block.get("type") != "source_table":
+        return ctx
+    effective = _effective_source_table(loaded_knowledge, block)
+    if effective is None:
         return ctx
     try:
-        rows = _read_source_table(loaded_knowledge, ctx["block"])["rows"]
+        rows = effective["rows"]
         r, c = ctx["row_index"] - 1, ctx["col_index"] - 1
+        if not (0 <= r < len(rows) and 0 <= c < len(rows[r])):
+            return ctx
         row = rows[r]
         labels = [_norm(candidate[c]) for candidate in rows[:min(r, 6)] if c < len(candidate)]
         if c:
@@ -1329,8 +1618,12 @@ def _credit_template_clauses(loaded):
 def _check_credit_claims(docs, loaded, authorizations, tender_compact, findings):
     supported = _supported_credit_claims(loaded, authorizations)
     bid = {"bid": docs.get("bid", [])}
-    generated = [(key, loc, ctx, claims) for _, key, loc, raw, ctx in _iter_doc_texts(bid)
-                 if (claims := [claim for claim in _credit_assertions(raw) if not claim[0] <= supported])]
+    generated = []
+    for _, key, loc, raw, ctx in _iter_doc_texts(bid, loaded_knowledge=loaded):
+        claims = [claim for claim in _credit_assertions(raw)
+                  if not claim[0] <= supported and not _match_is_original(claim[1], ctx)]
+        if claims:
+            generated.append((key, loc, ctx, claims))
     issues = "\n".join(text for _, _, _, text, _ in _iter_doc_texts({"issues": docs.get("issues", [])}))
     checklist = bool(_CREDIT_TODO.search(issues) and re.search(r"核[对实签验]|查[询验]|签章", issues))
     pending_sections = {}
@@ -1374,8 +1667,337 @@ def _check_credit_claims(docs, loaded, authorizations, tender_compact, findings)
                              "action": "保留整件原式和签章槽，在表单说明及清单标明经办查取当期凭证后核签。"})
 
 
+_QUOTE_CLAIM_CONTEXT_RE = re.compile(
+    r"投标总价|投标报价|响应总价|响应报价|报价总价|总报价|报价金额|报价总额|含税总价|含税报价|"
+    r"不含税总价|不含税报价|报价|总价"
+)
+_QUOTE_CLAIM_EXCLUDE_RE = re.compile(
+    r"最高|限价|控制价|预算|概算|估算|评分|评审|评标|分值|满分|标准分|得分|权重|业绩|历史|类似项目?|案例|"
+    r"中标|合同(?:金额|报价|总价|价格)|注册资本|注册资金|实收资本|保证金|投标有效期|有效期|单价|数量|上限|下限|"
+    r"不超过|不得超过|不高于|不得低于|报价唯一|基准价|评标价|报价得分|价格分|示例|模板|原文"
+)
+_DELIVERY_CLAIM_CONTEXT_RE = re.compile(
+    r"交货期|交货时间|交付期|交付时间|供货期|供货周期|工期|服务期限|服务期|履约期限|交货|交付|供货|到货|完工|竣工"
+)
+_DELIVERY_CLAIM_EXCLUDE_RE = re.compile(
+    r"质保|保修|质量保证期|有效期|评分|评审|评标|分值|满分|标准分|得分|权重|业绩|历史|类似项目?|案例|中标|"
+    r"合同金额|上限|不超过|不得超过|不高于|下限|提前.{0,8}(?:得|加)分|每.{0,8}得.{0,6}分|偏差|偏离|示例|模板|原文"
+)
+_CLAIM_PENDING_RE = re.compile(
+    r"待(?:填|报|定|确认|核|决策|补|经办|编制|澄清|办|签)|由(?:经办|人员|投标人|响应人|供应商|采购人)|"
+    r"留空|空槽|不填|不报价|是否|能否|另行|另定|商定|以.{0,8}为准|详见|见第|见附件|空白|_{2,}|＿{2,}|"
+    r"不预估|不自评|不计分|暂不|暂缓|样例|示例"
+)
+_CLAIM_CONFLICT_RE = re.compile(r"口径|张力|冲突|争议|矛盾|澄清|能否|是否|原文两处|分批|暂定|待定")
+_TENDER_REQUIREMENT_RE = re.compile(
+    r"招标文件|采购文件|询比文件|比选文件|谈判文件|采购需求|用户需求|技术规格|采购人要求|招标人要求|"
+    r"(?:投标人|响应人|供应商|报价人)(?:应|须|需|应当|必须)"
+)
+_SELF_COMMIT_RE = re.compile(r"我方|我公司|本公司|我司|本单位|投标人承诺|响应人承诺|供应商承诺|本投标人")
+_LABEL_REQUIREMENT_RE = re.compile(
+    r"招标要求|采购要求|招标文件|采购文件|原件|原文|评分标准|评审标准|评分项|评审因素"
+)
+_MONEY_TOKEN_RE = re.compile(
+    r"(?<![\d.])(?:人民币\s*)?(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
+    r"(?:\s*(?P<unit>万元|元))?(?![\d.])(?!,\d)(?!\s*[%％‰])"
+)
+_CLAUSE_SPLIT_RE = re.compile(r"[。；;!?！？\n，]|(?<!\d),(?!\d)")
+_DURATION_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_.年月])(?P<num>\d{1,3}(?:\.\d+)?|[一二三四五六七八九十百两]+)\s*"
+    r"(?P<unit>个工作日|工作日|日历天|个月|月|周|天|日|年)(?![\d年月号])"
+)
+
+
+def _canonical_money(num: str, unit: str | None) -> str | None:
+    try:
+        value = Decimal(str(num).replace(",", ""))
+    except Exception:
+        return None
+    if unit == "万元":
+        value *= 10000
+    if value <= 0:
+        return None
+    rendered = format(value, "f")
+    if "." in rendered:
+        rendered = rendered.rstrip("0").rstrip(".")
+    return rendered or None
+
+
+def _canonical_duration(num_token: str, unit: str) -> str | None:
+    raw = str(num_token).strip()
+    if re.fullmatch(r"\d+(?:\.\d+)?", raw):
+        number = format(Decimal(raw).normalize(), "f") if "." in raw else str(int(raw))
+    else:
+        parsed = _parse_cn_or_arabic_num(raw)
+        if parsed is None:
+            return None
+        number = str(parsed)
+    unit = str(unit).strip()
+    if unit in {"日", "天"}:
+        unit = "天"
+    elif unit in {"月", "个月"}:
+        unit = "个月"
+    return f"{number}{unit}" if unit else None
+
+
+def _duration_claims(text: str):
+    normed = _norm(text)
+    results = []
+    seen = set()
+    for match in _DURATION_TOKEN_RE.finditer(normed):
+        canonical = _canonical_duration(match.group("num"), match.group("unit"))
+        if canonical and canonical not in seen:
+            seen.add(canonical)
+            results.append((canonical, match.group(0).strip()))
+    return results
+
+
+def _quote_amount_claims(text: str, *, allow_bare: bool = False, default_unit: str | None = None):
+    normed = _norm(text)
+    if default_unit is None:
+        default_unit = "万元" if re.search(r"(?:（|\()\s*万元\s*(?:）|\))", normed) else "元"
+    unit_hint = bool(re.search(r"(?:（|\()\s*(?:万元|元|人民币)\s*(?:）|\))", normed)) or "人民币" in normed
+    results = []
+    seen = set()
+    for match in _MONEY_TOKEN_RE.finditer(normed):
+        num, unit = match.group("num"), match.group("unit")
+        if unit is None:
+            if not (allow_bare or unit_hint):
+                continue
+            after = normed[match.end():match.end() + 1]
+            if after and after not in "（(，,。；;：:）)】] \t":
+                continue
+            plain = num.replace(",", "")
+            if re.fullmatch(r"(?:19|20)\d{2}", plain):
+                continue
+            unit = default_unit
+        canonical = _canonical_money(num, unit)
+        if canonical and canonical not in seen:
+            seen.add(canonical)
+            results.append((canonical, match.group(0).strip()))
+    return results
+
+
+def _split_claim_clauses(text: str):
+    return [part.strip() for part in _CLAUSE_SPLIT_RE.split(_norm(text)) if part and part.strip()]
+
+
+def _collect_commercial_values(texts):
+    quotes: set[str] = set()
+    deliveries: set[str] = set()
+    for text in texts:
+        for clause in _split_claim_clauses(text):
+            if (_QUOTE_CLAIM_CONTEXT_RE.search(clause) and not _QUOTE_CLAIM_EXCLUDE_RE.search(clause)
+                    and not _CLAIM_PENDING_RE.search(clause)):
+                quotes.update(canonical for canonical, _ in _quote_amount_claims(clause, allow_bare=True))
+            if (_DELIVERY_CLAIM_CONTEXT_RE.search(clause) and not _DELIVERY_CLAIM_EXCLUDE_RE.search(clause)
+                    and not _CLAIM_PENDING_RE.search(clause) and not _CLAIM_CONFLICT_RE.search(clause)):
+                deliveries.update(canonical for canonical, _ in _duration_claims(clause))
+    return quotes, deliveries
+
+
+def _authorized_commercial_values(loaded_knowledge, auth_compact: str):
+    statements = []
+    authorizations = getattr(loaded_knowledge, "authorizations", None) if loaded_knowledge is not None else None
+    if isinstance(authorizations, (list, tuple)):
+        for entry in authorizations:
+            if isinstance(entry, dict) and isinstance(entry.get("statement"), str):
+                statements.append(entry["statement"])
+            elif isinstance(entry, str):
+                statements.append(entry)
+    if not statements and auth_compact:
+        statements = [str(auth_compact)]
+    return _collect_commercial_values(statements)
+
+
+def _xlsx_commercial_lines(sheets):
+    result = []
+    for sheet in sheets:
+        column_headers: dict[int, str] = {}
+        for row in sheet["rows"]:
+            cells = row.get("cells") or []
+            result.append(_norm(_xlsx_values(row)))
+            for index, cell in enumerate(cells, 1):
+                raw_value = cell.get("value")
+                if raw_value is None:
+                    continue
+                value = _norm(str(raw_value))
+                if not value:
+                    continue
+                column = cell.get("column")
+                column = column if isinstance(column, int) and column > 0 else index
+                header = column_headers.get(column, "")
+                looks_like_value = bool(
+                    _duration_claims(value) or _quote_amount_claims(value, allow_bare=True)
+                )
+                if header and looks_like_value:
+                    result.append(f"{header}\t{value}")
+                if not looks_like_value:
+                    column_headers[column] = value
+    return result
+
+
+def _tender_commercial_basis(loaded_knowledge, tender_compact: str):
+    lines = []
+    if loaded_knowledge is not None:
+        pages = getattr(loaded_knowledge, "tender_pages", None)
+        if callable(pages):
+            try:
+                for _, _, text in pages():
+                    lines.extend(_norm(text).splitlines())
+            except (AttributeError, KeyError, TypeError, ValueError):
+                pass
+        try:
+            for _, _, blocks in _official_docx(loaded_knowledge):
+                for block in blocks:
+                    lines.extend(_norm(line) for line in _docx_lines(block))
+        except (AttributeError, KeyError, TypeError, ValueError):
+            pass
+        try:
+            for _, sheets in _official_xlsx(loaded_knowledge):
+                lines.extend(_xlsx_commercial_lines(sheets))
+        except (AttributeError, KeyError, TypeError, ValueError):
+            pass
+    if not lines and tender_compact:
+        lines = [_norm(str(tender_compact))]
+    return _collect_commercial_values(lines)
+
+
+def _claim_kind_for_label(label: str):
+    text = _norm(label)
+    if not text or _LABEL_REQUIREMENT_RE.search(text):
+        return None
+    if _QUOTE_CLAIM_CONTEXT_RE.search(text) and not _QUOTE_CLAIM_EXCLUDE_RE.search(text):
+        return "quote"
+    if _DELIVERY_CLAIM_CONTEXT_RE.search(text) and not _DELIVERY_CLAIM_EXCLUDE_RE.search(text):
+        return "delivery"
+    return None
+
+
+_TABLE_NON_CLAIM_HEADER_RE = re.compile(
+    r"评分|分值|评审|评标|得分|满分|标准分|权重|页码|页次|序号|编号|税率|费率|比例"
+)
+
+
+def _table_claim_labels(ctx: dict):
+    row = ctx.get("row")
+    col = ctx.get("col_index")
+    if not isinstance(row, (list, tuple)) or not isinstance(col, int) or col < 2:
+        return []
+    c_idx = col - 1
+    headers = ctx.get("headers")
+    header = ""
+    if (ctx.get("row_index", 1) > 1 and isinstance(headers, (list, tuple))
+            and 0 <= c_idx < len(headers)):
+        header = _norm(str(headers[c_idx] or ""))
+    if header:
+        if _claim_kind_for_label(header):
+            return [header]
+        if (_QUOTE_CLAIM_EXCLUDE_RE.search(header) or _DELIVERY_CLAIM_EXCLUDE_RE.search(header)
+                or _LABEL_REQUIREMENT_RE.search(header)
+                or _TABLE_NON_CLAIM_HEADER_RE.search(header)):
+            return []
+    # Only the nearest non-empty cell to the left can label a key/value cell;
+    # never scan every left cell (a row item such as "总报价" may belong to
+    # another column and must not label a score or page-number cell).
+    label = ""
+    for index in range(c_idx - 1, -1, -1):
+        if index < len(row):
+            candidate = _norm(str(row[index] or ""))
+            if candidate:
+                label = candidate
+                break
+    return [label] if label else []
+
+
+def _pair_quote_claims(value_text: str, label: str):
+    normalized = _norm(value_text)
+    if not normalized.strip() or _CLAIM_PENDING_RE.search(normalized) or _CLAIM_CONFLICT_RE.search(normalized):
+        return []
+    default_unit = "万元" if "万元" in _norm(label) else "元"
+    claims = _quote_amount_claims(normalized, allow_bare=False, default_unit=default_unit)
+    if not claims:
+        claims = _quote_amount_claims(normalized, allow_bare=True, default_unit=default_unit)
+    return claims
+
+
+def _check_commercial_claims(doc, key, loc, raw_text, ctx, quote_auth, delivery_auth,
+                             quote_basis, delivery_basis, findings, emitted):
+    if doc != "bid":
+        return
+    visible = _norm(TODO_MARKER_RE.sub("", _visible_text(raw_text)))
+    if not visible.strip():
+        return
+
+    def add_claim(rule, matched, kind, clause):
+        signature = (loc, rule)
+        if signature in emitted:
+            return
+        emitted.add(signature)
+        if kind == "quote":
+            findings.append({
+                "doc": doc, "key": key, "location": loc, "rule": "unapproved_quote",
+                "matched": matched[:80],
+                "issue": f"未见项目报价决定或招标原件对应依据，却在《投标文件》中填报报价“{matched[:60]}”。",
+                "action": "将报价改为【待办-P1：经办确认投标报价】；仅在项目明确决定或冻结招标依据授权该金额后填写。",
+            })
+        else:
+            findings.append({
+                "doc": doc, "key": key, "location": loc, "rule": "unapproved_delivery_commitment",
+                "matched": matched[:80],
+                "issue": f"未见项目决定或招标原件依据，却在《投标文件》中承诺交货期“{matched[:60]}”。",
+                "action": "删除未授权交货期承诺，改为【待办-P3：经办确认交货期】并保留招标原文口径。",
+            })
+
+    def quote_allowed(canonical, matched):
+        return canonical in quote_auth or canonical in quote_basis or _match_is_original(matched, ctx)
+
+    def delivery_allowed(canonical, matched):
+        return canonical in delivery_auth or canonical in delivery_basis or _match_is_original(matched, ctx)
+
+    for clause in _split_claim_clauses(visible):
+        if (_QUOTE_CLAIM_CONTEXT_RE.search(clause) and not _QUOTE_CLAIM_EXCLUDE_RE.search(clause)
+                and not _CLAIM_PENDING_RE.search(clause)
+                and not (_TENDER_REQUIREMENT_RE.search(clause) and not _SELF_COMMIT_RE.search(clause))):
+            for canonical, display in _quote_amount_claims(clause, allow_bare=False):
+                if not quote_allowed(canonical, display):
+                    add_claim("unapproved_quote", display, "quote", clause)
+                    break
+        if (_DELIVERY_CLAIM_CONTEXT_RE.search(clause) and not _DELIVERY_CLAIM_EXCLUDE_RE.search(clause)
+                and not _CLAIM_PENDING_RE.search(clause) and not _CLAIM_CONFLICT_RE.search(clause)
+                and not (_TENDER_REQUIREMENT_RE.search(clause) and not _SELF_COMMIT_RE.search(clause))):
+            durations = _duration_claims(clause)
+            if len({canonical for canonical, _ in durations}) == 1:
+                canonical, display = durations[0]
+                if not delivery_allowed(canonical, display):
+                    add_claim("unapproved_delivery_commitment", display, "delivery", clause)
+
+    if ctx.get("type") in {"table_cell", "source_fill"}:
+        for label in _table_claim_labels(ctx):
+            kind = _claim_kind_for_label(label)
+            if not kind:
+                continue
+            if kind == "quote":
+                for canonical, display in _pair_quote_claims(visible, label):
+                    if not quote_allowed(canonical, display):
+                        add_claim("unapproved_quote", display, "quote", label)
+                        break
+            else:
+                normalized = _norm(visible)
+                if _CLAIM_PENDING_RE.search(normalized) or _CLAIM_CONFLICT_RE.search(normalized):
+                    continue
+                durations = _duration_claims(normalized)
+                if len({canonical for canonical, _ in durations}) == 1:
+                    canonical, display = durations[0]
+                    if not delivery_allowed(canonical, display):
+                        add_claim("unapproved_delivery_commitment", display, "delivery", label)
+
+
 def _check_overreach(docs: dict, tender_compact: str, auth_compact: str, findings: list[dict], loaded_knowledge=None):
-    for doc, key, loc, raw_text, ctx in _iter_doc_texts(docs):
+    quote_auth, delivery_auth = _authorized_commercial_values(loaded_knowledge, auth_compact)
+    quote_basis, delivery_basis = _tender_commercial_basis(loaded_knowledge, tender_compact)
+    emitted_commercial = set()
+    for doc, key, loc, raw_text, ctx in _iter_doc_texts(docs, loaded_knowledge=loaded_knowledge):
         text = _norm(TODO_MARKER_RE.sub("", raw_text))
         if not text:
             continue
@@ -1383,6 +2005,8 @@ def _check_overreach(docs: dict, tender_compact: str, auth_compact: str, finding
         # 1. Qualification overreach phrases
         for pat, msg in _OVERREACH_QUAL_PATTERNS:
             for m in pat.finditer(text):
+                if _match_is_original(m.group(0), ctx):
+                    continue
                 if "claim" in pat.groupindex:
                     before_claim = _QUAL_CLAUSE_BREAK.split(text[:m.start("claim")])[-1]
                     negated = (_has_negation_before(before_claim, len(before_claim))
@@ -1400,7 +2024,7 @@ def _check_overreach(docs: dict, tender_compact: str, auth_compact: str, finding
         # 2. Score overreach phrases
         for pat, msg in _OVERREACH_SCORE_PATTERNS:
             for m in pat.finditer(text):
-                if not _has_negation_before(text, m.start()):
+                if not _has_negation_before(text, m.start()) and not _match_is_original(m.group(0), ctx):
                     findings.append({
                         "doc": doc, "key": key, "location": loc, "rule": "overreach_score",
                         "matched": m.group(0), "issue": msg,
@@ -1409,6 +2033,7 @@ def _check_overreach(docs: dict, tender_compact: str, auth_compact: str, finding
                     break
 
         # 3. Table-cell specialized checks (self-score column & sensitive qualification status column)
+        commercial_ctx = ctx
         ctx = _docx_fill_context(ctx, loaded_knowledge)
         if ctx.get("type") == "table_cell" and ctx["row_index"] > 1:
             headers = [_norm(h) for h in ctx.get("headers", [])]
@@ -1417,7 +2042,8 @@ def _check_overreach(docs: dict, tender_compact: str, auth_compact: str, finding
             row_text = " ".join(_norm(c) for c in ctx.get("row", []))
 
             if _SELF_SCORE_COL_RE.search(col_header):
-                if not _PENDING_SCORE_CELL_RE.search(text) and _BARE_SCORE_CLAIM_RE.search(text):
+                if (not _PENDING_SCORE_CELL_RE.search(text) and _BARE_SCORE_CLAIM_RE.search(text)
+                        and not _match_is_original(text, ctx)):
                     findings.append({
                         "doc": doc, "key": key, "location": loc, "rule": "overreach_self_score_cell",
                         "matched": text[:60],
@@ -1426,7 +2052,8 @@ def _check_overreach(docs: dict, tender_compact: str, auth_compact: str, finding
                     })
 
             if _QUAL_STATUS_COL_RE.match(col_header) and _QUAL_SENSITIVE_ROW_RE.search(row_text):
-                if _BARE_QUAL_PASS_RE.match(text):
+                qual_text = re.sub(r"^(?:状态|结论|自检结论|核验结论|满足性)\s*[:：]\s*", "", text)
+                if _BARE_QUAL_PASS_RE.match(qual_text) and not _match_is_original(text, ctx):
                     findings.append({
                         "doc": doc, "key": key, "location": loc, "rule": "overreach_qual_status_cell",
                         "matched": text[:40],
@@ -1434,19 +2061,34 @@ def _check_overreach(docs: dict, tender_compact: str, auth_compact: str, finding
                         "action": "改为具体现状（如“候选在册，缺签章页/待经办核验”或“文本在册，待签章”），不得直接标“满足/已具备”。",
                     })
 
+            if not _SELF_SCORE_COL_RE.search(col_header) and not _QUAL_STATUS_COL_RE.match(col_header):
+                left_text = " ".join(_norm(c) for c in ctx.get("row", [])[:c_idx])
+                qual_label = re.search(r"资格条件|资格要求|资质要求|业绩要求|项目经理资格|资格审查", left_text)
+                qual_cell = re.sub(r"^(?:状态|结论|是否满足|审查结果|核验结果)\s*[:：]\s*", "", text)
+                if (qual_label and _BARE_QUAL_PASS_RE.match(qual_cell)
+                        and not _match_is_original(text, ctx)):
+                    findings.append({
+                        "doc": doc, "key": key, "location": loc, "rule": "overreach_qualification",
+                        "matched": text[:60],
+                        "issue": f"“{qual_label[0]}”栏直接填了“{text[:40]}”，属于未经核验的资格满足结论。",
+                        "action": "改为客观陈述候选材料与缺页/待核状态，不代为判定资格满足。",
+                    })
+
         # 4. Unilateral conflict resolution / unapproved manufacturer identity / fabricated notice deadline
-        if doc == "bid" and _UNILATERAL_MANUFACTURER_RE.search(text) and "制造商" not in auth_compact:
-            if not _has_negation_before(text, _UNILATERAL_MANUFACTURER_RE.search(text).start()):
-                findings.append({
-                    "doc": doc, "key": key, "location": loc, "rule": "unapproved_identity",
-                    "matched": _UNILATERAL_MANUFACTURER_RE.search(text).group(0),
-                    "issue": "缺少公司本次明确决定时，不得仅凭营业执照经营范围宣称“拟以制造商身份响应”。",
-                    "action": "改为“【待办-P0：核实制造商或代理商响应身份】”，并在待办清单列为 P0 决策项。",
-                })
+        identity = _UNILATERAL_MANUFACTURER_RE.search(text)
+        if (doc == "bid" and identity and "制造商" not in auth_compact
+                and not _has_negation_before(text, identity.start())
+                and not _match_is_original(identity.group(0), ctx)):
+            findings.append({
+                "doc": doc, "key": key, "location": loc, "rule": "unapproved_identity",
+                "matched": identity.group(0),
+                "issue": "缺少公司本次明确决定时，不得仅凭营业执照经营范围宣称“拟以制造商身份响应”。",
+                "action": "改为“【待办-P0：核实制造商或代理商响应身份】”，并在待办清单列为 P0 决策项。",
+            })
 
         if _SIMULTANEOUS_SATISFY_RE.search(text) and "能否同时满足" not in text and "是否同时满足" not in text:
             m = _SIMULTANEOUS_SATISFY_RE.search(text)
-            if not _has_negation_before(text, m.start()):
+            if not _has_negation_before(text, m.start()) and not _match_is_original(m.group(0), ctx):
                 findings.append({
                     "doc": doc, "key": key, "location": loc, "rule": "unilateral_conflict_resolution",
                     "matched": m.group(0),
@@ -1456,7 +2098,8 @@ def _check_overreach(docs: dict, tender_compact: str, auth_compact: str, finding
 
         if doc == "bid" and _FIRST_BATCH_COMMIT_RE.search(text):
             m = _FIRST_BATCH_COMMIT_RE.search(text)
-            if "首批" not in tender_compact and "首批" not in auth_compact and not _has_negation_before(text, m.start()):
+            if ("首批" not in tender_compact and "首批" not in auth_compact
+                    and not _has_negation_before(text, m.start()) and not _match_is_original(m.group(0), ctx)):
                 findings.append({
                     "doc": doc, "key": key, "location": loc, "rule": "unapproved_delivery_commitment",
                     "matched": m.group(0),
@@ -1466,13 +2109,141 @@ def _check_overreach(docs: dict, tender_compact: str, auth_compact: str, finding
 
         if doc == "bid" and (m := _NOTICE_DEADLINE_RE.search(text)):
             phrase = _compact(m.group(0))
-            if phrase not in tender_compact and phrase not in auth_compact and not _has_negation_before(text, m.start()):
+            if (phrase not in tender_compact and phrase not in auth_compact
+                    and not _has_negation_before(text, m.start()) and not _match_is_original(m.group(0), ctx)):
                 findings.append({
                     "doc": doc, "key": key, "location": loc, "rule": "unapproved_delivery_commitment",
                     "matched": m.group(0),
                     "issue": f"采购原件未出现“{m.group(0)}”的起算约定且无公司决定，禁止擅自新增交付时限承诺。",
                     "action": "删除自行拟定的通知起算时限，改为引用原件分批要求并标【待办-P3：澄清后确认】。",
                 })
+
+        _check_commercial_claims(
+            doc, key, loc, raw_text, commercial_ctx, quote_auth, delivery_auth, quote_basis, delivery_basis,
+            findings, emitted_commercial)
+
+
+_PRIORITY_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])P[0-3](?![A-Za-z0-9])")
+_P0_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])P0(?![A-Za-z0-9])")
+_P0_DESC_PREFIX_RE = re.compile(
+    r"^\s*(?:(?:[（(]?\s*(?:[一二三四五六七八九十]+|\d{1,3})\s*[、.．)）]|[-*•·])\s*)*"
+    r"[【\[（(]?\s*(?:待办\s*[-－—–]?\s*)?P0(?![A-Za-z0-9])"
+    r"(?!\s*[/／、,，]\s*P[1-3])"
+    r"\s*(?:[】\]）)])?\s*(?:[-－—–:：、.．]\s*)?(?P<rest>.*)$"
+)
+_ISSUE_EMPTY_COMPACT = frozenset({
+    "", "无", "暂无", "待补充", "待补", "略", "无事项", "暂无事项", "不涉及", "无p0事项",
+})
+_ISSUE_LABEL_COMPACT = frozenset({
+    "p0", "p1", "p2", "p3",
+    "事项", "待办", "待办事项", "问题", "风险", "说明", "清单", "要求", "提示", "备注",
+})
+_ISSUE_LEAD_RE = re.compile(
+    r"^(?:(?:以下|下列|如下)(?:为|是)?(?:p0|本级)?(?:事项|问题|风险|清单|内容|条目|待办)?"
+    r"|(?:p0|本级)?(?:事项|问题|风险|清单|内容|条目|待办)(?:如下|如下所示)?)$"
+)
+
+
+def _substantive_issue_text(text: str | None) -> str:
+    compact = _compact(text).replace(_compact(TODO_CLEAR_NOTICE), "")
+    if compact in _ISSUE_EMPTY_COMPACT or compact in _ISSUE_LABEL_COMPACT or _ISSUE_LEAD_RE.fullmatch(compact):
+        return ""
+    return compact if len(compact) >= 2 else ""
+
+
+def _issue_cell_content(cell) -> str:
+    return _substantive_issue_text(_PRIORITY_TOKEN_RE.sub("", str(cell or "")))
+
+
+def _p0_description_has_content(text: str) -> bool:
+    match = _P0_DESC_PREFIX_RE.match(text)
+    return bool(match and _substantive_issue_text(match.group("rest")))
+
+
+def _p0_table_has_content(rows) -> bool:
+    if not isinstance(rows, list) or len(rows) < 2:
+        return False
+    header = rows[0] if isinstance(rows[0], (list, tuple)) else []
+    data_rows = [row for row in rows[1:] if isinstance(row, (list, tuple))]
+    for col, cell in enumerate(header):
+        if set(_PRIORITY_TOKEN_RE.findall(_norm(str(cell or "")))) == {"P0"}:
+            if any(col < len(row) and _issue_cell_content(row[col]) for row in data_rows):
+                return True
+    for row in data_rows:
+        cells = [str(cell or "") for cell in row]
+        if not any(_issue_cell_content(cell) for cell in cells):
+            continue
+        for idx, cell in enumerate(cells):
+            norm = _norm(cell)
+            if set(_PRIORITY_TOKEN_RE.findall(norm)) != {"P0"}:
+                continue
+            if any(_issue_cell_content(other) for j, other in enumerate(cells) if j != idx):
+                return True
+            if _substantive_issue_text(_P0_TOKEN_RE.sub("", norm)):
+                return True
+    return False
+
+
+def _issues_have_actual_p0(docs: dict) -> bool:
+    for _key, blocks in docs.get("issues", []):
+        p0_level: int | None = None
+        for block in blocks:
+            if not isinstance(block, dict):
+                continue
+            kind = block.get("type")
+            if kind in {"heading", "title"}:
+                text = _norm(block.get("text"))
+                level = block.get("level", 1)
+                level = level if isinstance(level, int) else 1
+                tokens = set(_PRIORITY_TOKEN_RE.findall(text))
+                if tokens == {"P0"} and len(_compact(text)) < 80:
+                    p0_level = level
+                elif p0_level is not None and level > p0_level and not (tokens - {"P0"}):
+                    if _substantive_issue_text(text):
+                        return True
+                else:
+                    p0_level = None
+                continue
+            if kind == "table":
+                rows = block.get("rows") or []
+                if isinstance(rows, list) and len(rows) >= 2:
+                    if p0_level is not None and any(
+                        isinstance(row, (list, tuple)) and any(_issue_cell_content(c) for c in row)
+                        for row in rows[1:]
+                    ):
+                        return True
+                    if _p0_table_has_content(rows):
+                        return True
+                continue
+            text = block.get("text")
+            if not isinstance(text, str):
+                continue
+            norm = _norm(text)
+            if p0_level is not None:
+                other = set(_PRIORITY_TOKEN_RE.findall(norm)) - {"P0"}
+                if not other and _substantive_issue_text(norm):
+                    return True
+            if _p0_description_has_content(norm):
+                return True
+    return False
+
+
+def _check_p0_checklist_coverage(docs: dict, findings: list[dict], issues_key: str):
+    has_full_p0 = False
+    for _doc, _key, _loc, raw, _ctx in _iter_doc_texts({"bid": docs.get("bid", [])}):
+        for match in TODO_MARKER_RE.finditer(_TODO_SEARCH_LITERAL.sub("", raw)):
+            if match["priority"] == "P0" and not match.group("anchor"):
+                has_full_p0 = True
+                break
+        if has_full_p0:
+            break
+    if not has_full_p0 or _issues_have_actual_p0(docs):
+        return
+    findings.append({
+        "doc": "issues", "key": issues_key, "location": "document", "rule": "missing_p0_in_checklist",
+        "issue": "《投标文件》正文存在完整 P0 待办事项，但《待办与风险清单》未列出实际 P0 事项（仅见清零提示、较低优先级事项或空 P0 标题）。",
+        "action": "在《待办与风险清单》的 P0 部分逐条列明正文全部 P0 待办标记对应的具体事项、责任人与办理要求。",
+    })
 
 
 def _check_evidence_and_gaps(docs: dict, loaded_knowledge, findings: list[dict]):
@@ -1578,6 +2349,7 @@ def _check_evidence_and_gaps(docs: dict, loaded_knowledge, findings: list[dict])
             missing_ss_groups.append(gid)
 
     first_issue_key = docs["issues"][0][0] if docs.get("issues") else "todo"
+    _check_p0_checklist_coverage(docs, findings, first_issue_key)
     if missing_stamp_groups and not any(k in issues_compact for k in ("签章页", "签署页", "合同签章", "合同签署")):
         findings.append({
             "doc": "issues", "key": first_issue_key, "location": "document", "rule": "missing_gap_in_checklist",
@@ -2512,6 +3284,57 @@ def word_response_tables(loaded_knowledge):
                     yield source_id, block["block"]
 
 
+def _validate_source_table_edits(block, original_rows, *, fillable_allowed=None, pdf=False):
+    """Validate fills/cell_edits against original cells with draft's edit semantics."""
+    if __package__:
+        from . import draft
+    else:
+        import draft
+    fills = block.get("fills", []) or []
+    if not isinstance(fills, list):
+        raise ValueError()
+    fill_coords = []
+    for fill in fills:
+        if not isinstance(fill, (list, tuple)) or len(fill) != 3:
+            raise ValueError()
+        row, col, text = fill
+        if (type(row) is not int or type(col) is not int
+                or not (0 <= row < len(original_rows) and 0 <= col < len(original_rows[row]))):
+            raise ValueError()
+        if not isinstance(text, str):
+            raise ValueError()
+        original_cell = original_rows[row][col]
+        original_text = "" if original_cell is None else str(original_cell)
+        if pdf:
+            if original_text.strip():
+                raise ValueError()
+        elif fillable_allowed is not None and (row, col) not in fillable_allowed:
+            raise ValueError()
+        fill_coords.append((row, col))
+    if len(fill_coords) != len(set(fill_coords)):
+        raise ValueError()
+    raw_edits = block.get("cell_edits", []) or []
+    if not isinstance(raw_edits, list):
+        raise ValueError()
+    fill_set = set(fill_coords)
+    edits_by_cell = {}
+    for edit in raw_edits:
+        if (not isinstance(edit, list) or len(edit) != 4
+                or type(edit[0]) is not int or type(edit[1]) is not int):
+            raise ValueError()
+        er, ec, ebefore, eafter = edit
+        if (er, ec) in fill_set or not (0 <= er < len(original_rows) and 0 <= ec < len(original_rows[er])):
+            raise ValueError()
+        if not isinstance(ebefore, str) or not ebefore or not isinstance(eafter, str):
+            raise ValueError()
+        edits_by_cell.setdefault((er, ec), []).append(
+            (ebefore, eafter, f"source_table.cell_edits 第{er}行第{ec}列"))
+    for (er, ec), ops in edits_by_cell.items():
+        original_cell = original_rows[er][ec]
+        original_text = "" if original_cell is None else str(original_cell)
+        draft._apply_plain_text_edits(original_text, ops)
+
+
 def _check_docx_response_tables(loaded_knowledge, docs, findings):
     docx = {source_id: (source, blocks) for source_id, source, blocks in _official_docx(loaded_knowledge)}
     primary = _main_source_id(loaded_knowledge)
@@ -2546,7 +3369,26 @@ def _check_docx_response_tables(loaded_knowledge, docs, findings):
                         "action": "用 bid_tender_docx 核对纯段落起止块号（不含表格）及 edits 中的唯一原文片段 before。",
                     })
                 continue
-            if block["type"] != "source_table" or "block" not in block:
+            if block["type"] != "source_table":
+                continue
+            if "block" not in block:
+                if not block.get("cell_edits") and not block.get("fills"):
+                    continue
+                try:
+                    native = _read_source_table(loaded_knowledge, block)
+                    original_rows = [list(row) for row in (native.get("rows") or [])]
+                    if not original_rows:
+                        raise ValueError()
+                    _validate_source_table_edits(block, original_rows, pdf=True)
+                except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+                    findings.append({
+                        "doc": "bid", "key": key, "location": f"block:{index}",
+                        "rule": "pdf_source_table_invalid",
+                        "source_id": block.get("source_id"),
+                        "page": block.get("page"), "table": block.get("table"),
+                        "issue": "PDF 原表定位缺少有效冻结原表，或 fills/cell_edits 越界、改写了固定文字/单位/数字，或与填槽冲突。",
+                        "action": "用投标原件核对 source_id/page/table；fills 仅填空白格，cell_edits 仅在原格原文上做唯一且不改固定文字/单位/数字的占位替换。",
+                    })
                 continue
             source_id, number = block.get("source_id"), block["block"]
             try:
@@ -2561,30 +3403,10 @@ def _check_docx_response_tables(loaded_knowledge, docs, findings):
                         "action": "请改用普通 table 照录该表结构与表头内容，勿继续引用该 source_table。",
                     })
                     continue
-                allowed = {(slot["row"], slot["column"]) for slot in native["fillable_slots"]}
-                fills = [(row, col) for row, col, _ in block.get("fills", [])]
-                if len(fills) != len(set(fills)) or not set(fills) <= allowed:
-                    raise ValueError()
-                raw_edits = block.get("cell_edits", [])
-                if raw_edits:
-                    if not isinstance(raw_edits, list):
-                        raise ValueError()
-                    work_rows = [list(r) for r in (native.get("rows") or [])]
-                    fill_set = set(fills)
-                    for edit in raw_edits:
-                        if (not isinstance(edit, list) or len(edit) != 4
-                                or type(edit[0]) is not int or type(edit[1]) is not int):
-                            raise ValueError()
-                        er, ec, ebefore, eafter = edit
-                        if (er, ec) in fill_set or not (0 <= er < len(work_rows) and 0 <= ec < len(work_rows[er])):
-                            raise ValueError()
-                        if not isinstance(ebefore, str) or not ebefore or not isinstance(eafter, str):
-                            raise ValueError()
-                        cur_txt = str(work_rows[er][ec] or "").replace("\r\n", "\n")
-                        b_norm = ebefore.replace("\r\n", "\n")
-                        if cur_txt.count(b_norm) != 1:
-                            raise ValueError()
-                        work_rows[er][ec] = cur_txt.replace(b_norm, eafter.replace("\r\n", "\n"), 1)
+                allowed = {(slot["row"], slot["column"]) for slot in native.get("fillable_slots", [])}
+                original_rows = [list(row) for row in (native.get("rows") or [])]
+                mounted.add((source_id, number))
+                _validate_source_table_edits(block, original_rows, fillable_allowed=allowed, pdf=False)
                 extra_rows = block.get("append_rows", [])
                 if extra_rows:
                     expected_cols = len(native["rows"][0]) if native.get("rows") else 0
@@ -2596,11 +3418,10 @@ def _check_docx_response_tables(loaded_knowledge, docs, findings):
                 findings.append({
                     "doc": "bid", "key": key, "location": f"block:{index}",
                     "rule": "docx_source_table_invalid", "source_id": source_id, "blocks": [number],
-                    "issue": "DOCX 表格定位缺少有效冻结原表，或填槽越过了可填范围。",
-                    "action": "用 bid_tender_docx 核对 source_id、表格块号和 fillable_slots，保留固定文字及合并区。",
+                    "issue": "DOCX 表格定位缺少有效冻结原表，填槽越过可填范围，或 cell_edits 改写了固定文字/单位/数字或引用先前编辑结果。",
+                    "action": "用 bid_tender_docx 核对 source_id、表格块号和 fillable_slots，保留固定文字及合并区；cell_edits 均须基于原格原文定位。",
                 })
                 continue
-            mounted.add((source_id, number))
     for source_id, number in word_response_tables(loaded_knowledge):
         if source_id not in whole_attachments and (source_id, number) not in mounted:
             findings.append({

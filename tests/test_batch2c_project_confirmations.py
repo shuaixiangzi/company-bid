@@ -339,9 +339,10 @@ def test_confirmation_routes_and_migration(monkeypatch):
         client.put(f"/projects/{pid}/confirmation", json={"bid_params": {"package_no": "02包"}})
 
 
-def test_blind4_offline_republish_replay_with_confirmation_passes_strict_guardrail(tmp_path: Path, monkeypatch):
-    """If local Blind #4 frozen draft exists, verify applying a confirmation snapshot still passes strict guardrail ($0)."""
-    src_work = Path(r"F:\company-bid\.local\local-try\store\dsh\cf8fa8838fc9d410167b46f7")
+def test_blind4_offline_republish_rejects_existing_internal_meta(tmp_path: Path, monkeypatch):
+    """Historical Blind #4 replay stays read-only and is rejected for existing internal meta leakage."""
+    repo_root = Path(__file__).resolve().parents[1]
+    src_work = repo_root / ".local" / "local-try" / "store" / "dsh" / "cf8fa8838fc9d410167b46f7"
     src_db = src_work / "draft" / "draft.sqlite"
     src_manifest = src_work / "manifest.private.local.json"
     if not (src_db.is_file() and src_manifest.is_file()):
@@ -392,20 +393,94 @@ def test_blind4_offline_republish_replay_with_confirmation_passes_strict_guardra
         },
         "warnings": [],
     }
-    applied = pc.apply_confirmation_to_draft(dst_db, manifest_obj, snapshot)
-    assert applied["personnel_count"] == 1 and applied["performance_count"] == 1
+    pc.apply_confirmation_to_draft(dst_db, manifest_obj, snapshot)
 
-    harness_dir = str(Path(r"F:\company-bid\experiments\deepseek_harness"))
+    harness_dir = str(repo_root / "experiments" / "deepseek_harness")
     if harness_dir not in sys.path:
         sys.path.insert(0, harness_dir)
+    import draft
+    import knowledge
+
     monkeypatch.setenv("DSH_BID_MANIFEST", str(src_manifest))
     monkeypatch.setenv("DSH_BID_OUTPUT", str(out_dir))
     monkeypatch.setenv("DSH_BID_PUBLISH_MODE", "semi_finished")
-    import draft
-    import knowledge
     knowledge._loaded.cache_clear()
     try:
-        receipt = draft.publish_current("内蒙古西部天然气测试重发", allow_degraded=False)
+        with pytest.raises(draft.GuardrailRejected) as exc_info:
+            draft.publish_current("内蒙古西部天然气测试重发", allow_degraded=False)
+    finally:
+        knowledge._loaded.cache_clear()
+    review_id = exc_info.value.review_id
+    receipt = json.loads((out_dir / "claim-receipts" / f"{review_id}.json").read_text(encoding="utf-8"))
+    findings = receipt["review"]["findings"]
+    assert any(f["rule"] == "bid_internal_meta_leakage" for f in findings)
+    assert all(f["rule"] != "tender_source_unavailable" for f in findings)
+
+
+def test_synthetic_strict_republish_with_postal_code_confirmation_passes(tmp_path: Path, monkeypatch):
+    """A clean synthetic draft remains publishable under the strict guardrail."""
+    from test_writing_habits_and_layout_blocks import _build_fixture_manifest
+
+    repo_root = Path(__file__).resolve().parents[1]
+    harness_dir = str(repo_root / "experiments" / "deepseek_harness")
+    if harness_dir not in sys.path:
+        sys.path.insert(0, harness_dir)
+    import draft
+    import guardrail
+    import knowledge
+
+    manifest_file, loaded = _build_fixture_manifest(tmp_path)
+    manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+    out_dir = tmp_path / "synthetic"
+    out_dir.mkdir()
+    db_path = out_dir / "draft.sqlite"
+    title = "合成测试项目投标文件"
+
+    monkeypatch.setenv("DSH_BID_MANIFEST", str(manifest_file))
+    monkeypatch.setenv("DSH_BID_OUTPUT", str(out_dir))
+    monkeypatch.setenv("DSH_BID_PUBLISH_MODE", "semi_finished")
+    knowledge._loaded.cache_clear()
+    try:
+        draft.call("draft_write", {
+            "doc": "bid",
+            "key": "front",
+            "order": 1,
+            "blocks": [
+                {"type": "title", "text": title},
+                {"type": "toc"},
+                {"type": "heading", "level": 1, "text": "商务响应"},
+                {"type": "p", "text": "【待办-P0：提交前确认签章】"},
+            ],
+        })
+        draft.call("draft_write", {
+            "doc": "issues",
+            "key": "p0",
+            "order": 1,
+            "blocks": [
+                {"type": "heading", "level": 1, "text": "P0 待办与风险"},
+                {
+                    "type": "table",
+                    "header_rows": 1,
+                    "rows": [
+                        ["级别", "事项", "处理方式"],
+                        ["P0", "提交前确认签章", guardrail.TODO_CLEAR_NOTICE],
+                    ],
+                },
+                {"type": "p", "text": guardrail.TODO_CLEAR_NOTICE},
+            ],
+        })
+        snapshot = {
+            "revision": 1,
+            "payload": {
+                "personnel_assignments": [],
+                "selected_performance_keys": [],
+                "bid_params": {"postal_code": "266000"},
+            },
+            "resolved": {"personnel": [], "performances": []},
+            "warnings": [],
+        }
+        pc.apply_confirmation_to_draft(db_path, manifest, snapshot)
+        receipt = draft.publish_current(title, allow_degraded=False)
         assert receipt["version"]
         assert receipt.get("guardrail_mode", "strict") == "strict"
     finally:
@@ -502,7 +577,7 @@ def test_in_place_role_swap_mutual_swap_and_consecutive_republish(tmp_path: Path
     assert ch7_after[2]["group_id"] == "library-group-personnel_social_security-g020"
     assert ch7_after[2]["caption"].startswith("7.5-2 孙善飞（拟派安全负责人）：")
     ch2_after = json.loads(conn.execute("SELECT body FROM chapters WHERE role='bid' AND key='ch2'").fetchone()[0])["blocks"]
-    assert ch2_after[0]["fills"][0][2] == "孙善飞"
+    assert ch2_after[0]["fills"][0][2] == "王力志"  # bare fill without explicit role/group context preserved
     assert "王力志" in ch2_after[1]["text"]  # historical performance prose preserved!
     assert "孙善飞" in ch2_after[2]["text"] and "g020" in ch2_after[2]["text"]
     p2_after = json.loads(conn.execute("SELECT body FROM chapters WHERE role='issues' AND key='p2'").fetchone()[0])["blocks"]

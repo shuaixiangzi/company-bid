@@ -778,6 +778,14 @@ def test_source_table_cell_edits_replaces_any_template_cell_with_zero_regexes(tm
         "issues": [("intro", [{"type": "p", "text": guardrail.TODO_CLEAR_NOTICE}])],
     }
     findings: list[dict] = []
+    guardrail._check_todo_markers(docs_guard, findings)
+    assert any(f["rule"] == "nonstandard_todo_marker" for f in findings)
+
+    docs_guard["bid"][0][1][1:] = [
+        {"type": "p", "text": "【待办-P1：#1 填报含税/不含税报价】"},
+        {"type": "p", "text": "【待办-P2：#2 备注栏核填】"},
+    ]
+    findings = []
     counts = guardrail._check_todo_markers(docs_guard, findings)
     assert not findings
     assert counts["P1"] >= 2 and counts["P2"] >= 1

@@ -213,3 +213,281 @@ def test_knowledge_tender_map_exposes_file_roles_and_excluded_and_bundle_decisio
     assert "自动隔离" in tmap["excluded_tender_files_notice"]
     facts = json.loads(knowledge.call("bid_company_facts", {})[0]["text"])
     assert facts["items"][0]["statement"] == "确认分包A"
+
+
+from decimal import Decimal
+
+from company_bid import provider
+from company_bid.runtime import ProviderBudgetError, usage_cost_estimate
+
+
+class _FakeSpan:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def get_span_context(self):
+        return SimpleNamespace(trace_id=0x1234, span_id=0x5678)
+
+    def set_attributes(self, attributes):
+        self.attributes = attributes
+
+    def set_status(self, status):
+        self.status = status
+
+
+class _FakePlatformContext:
+    def __init__(self, tmp_path: Path, *, fail_capture_prefix=None, reserve_error=None):
+        self.execution_config = {"platform_budget": {
+            "max_model_calls": 5, "max_ocr_pages": 5,
+            "max_estimated_usd": "2.50", "max_execution_seconds": 3600,
+        }}
+        self.run_id = "run-1"
+        self.node_key = "SEMI_FINISHED"
+        self.attempt_id = "attempt-1"
+        self.state = {}
+        self.reserve_calls = []
+        self.settle_calls = []
+        self.captures = []
+        self.events = []
+        self.order = []
+        self.fail_capture_prefix = fail_capture_prefix
+        self.reserve_error = reserve_error
+        self.executor = SimpleNamespace(store=SimpleNamespace(
+            root=tmp_path, quota=None, read_state=lambda _run_id: self.state))
+
+    def reserve_call(self, call_id, call_attempt, estimated_upper_usd, max_run_usd, max_run_calls, **kwargs):
+        self.order.append("reserve")
+        record = {"call_id": call_id, "call_attempt": call_attempt,
+                  "estimated_upper_usd": estimated_upper_usd, "max_run_usd": max_run_usd,
+                  "max_run_calls": max_run_calls, **kwargs}
+        self.reserve_calls.append(record)
+        if self.reserve_error is not None:
+            raise self.reserve_error
+
+    def settle_call_usage(self, call_id, call_attempt, input_tokens, output_tokens, total_tokens,
+                          *, response_sha256, unit_id=None):
+        self.order.append("settle")
+        reserve = next(r for r in self.reserve_calls if r["call_id"] == call_id)
+        cost = usage_cost_estimate(input_tokens, output_tokens,
+                                   reserve["input_usd_per_million"], reserve["output_usd_per_million"])
+        self.settle_calls.append({"call_id": call_id, "call_attempt": call_attempt,
+                                  "input_tokens": input_tokens, "output_tokens": output_tokens,
+                                  "total_tokens": total_tokens, "response_sha256": response_sha256,
+                                  "cost": cost})
+        return {"known_usage_cost_estimate_usd": str(cost),
+                "exceeds_reserved_upper": cost > Decimal(str(reserve["estimated_upper_usd"]))}
+
+    def capture(self, name, payload, *, partial=False):
+        self.captures.append((name, payload, partial))
+        if self.fail_capture_prefix and name.startswith(self.fail_capture_prefix):
+            return {"status": "write_failed"}
+        return {"status": "partial" if partial else "captured"}
+
+    def call_span(self, metadata):
+        return _FakeSpan()
+
+    def call_event(self, event, metadata=None):
+        self.events.append((event, metadata))
+
+
+def _multi_files() -> list[dict]:
+    return [
+        {"source_id": "s1", "sha256": "1" * 64, "filename": "a.pdf", "format": "pdf",
+         "is_embedded": False, "readable_units": 19, "head_excerpt": "防腐蚀开挖验证项目技术方案"},
+        {"source_id": "s2", "sha256": "2" * 64, "filename": "b.pdf", "format": "pdf",
+         "is_embedded": False, "readable_units": 98, "head_excerpt": "询比采购文件 第一章 采购公告"},
+        {"source_id": "s3", "sha256": "3" * 64, "filename": "c.pdf", "format": "pdf",
+         "is_embedded": False, "readable_units": 5, "head_excerpt": "工程量清单及最高限价汇总表"},
+        {"source_id": "s4", "sha256": "4" * 64, "filename": "d.pdf", "format": "pdf",
+         "is_embedded": False, "readable_units": 12, "head_excerpt": "某无关建筑工程项目投标文件"},
+    ]
+
+
+def _platform_llm_response(*, prompt_tokens=100, completion_tokens=50) -> bytes:
+    payload = {
+        "id": "req-1",
+        "choices": [{"message": {"content": json.dumps({"file_roles": [
+            {"source_id": "s1", "filename": "a.pdf", "role": "tender_supplement", "reason": "技术方案附件"},
+            {"source_id": "s2", "filename": "b.pdf", "role": "tender_main", "reason": "正式采购主文件"},
+            {"source_id": "s3", "filename": "c.pdf", "role": "tender_boq", "reason": "工程量清单"},
+            {"source_id": "s4", "filename": "d.pdf", "role": "suspected_unrelated", "reason": "项目不符"},
+        ]}, ensure_ascii=False)}}],
+        "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
+                  "total_tokens": prompt_tokens + completion_tokens},
+    }
+    return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+
+def test_platform_billing_success_captures_redacts_settles_and_caches(tmp_path: Path, monkeypatch):
+    files = _multi_files()
+    ctx = _FakePlatformContext(tmp_path)
+    secret = "platform-secret-value"
+    http_calls = []
+
+    def fake_http(endpoint, payload, used_secret, timeout):
+        ctx.order.append("http")
+        http_calls.append((endpoint, payload, used_secret, timeout))
+        return _platform_llm_response()
+
+    monkeypatch.setattr(provider, "http_request", fake_http)
+    usage = {}
+    result = tfr.classify_tender_bundle_roles(
+        files, backend="deepseek", credential=lambda: secret, cache_dir=tmp_path / "cache",
+        billing_ctx=ctx, guard=lambda: None, usage_out=usage,
+    )
+    assert result["classification_source"] == "llm"
+    assert result["main_source_id"] == "s2"
+    assert result["excluded_source_ids"] == ["s4"]
+    assert len(http_calls) == 1
+    endpoint, request_body, used_secret, timeout = http_calls[0]
+    assert endpoint == provider.DEEPSEEK_DIRECT_ENDPOINT
+    assert used_secret == secret
+    assert timeout == 30
+    assert len(ctx.reserve_calls) == 1
+    reserve = ctx.reserve_calls[0]
+    assert reserve["call_attempt"] == 1
+    assert reserve["estimated_upper_usd"] > 0
+    assert reserve["input_usd_per_million"] == 0.30
+    assert reserve["output_usd_per_million"] == 1.20
+    assert reserve["input_hash"] == provider.digest(request_body)
+    assert ctx.order.index("reserve") < ctx.order.index("http") < ctx.order.index("settle")
+    assert len(ctx.settle_calls) == 1
+    settlement = ctx.settle_calls[0]
+    assert (settlement["input_tokens"], settlement["output_tokens"], settlement["total_tokens"]) == (100, 50, 150)
+    assert len(settlement["response_sha256"]) == 64
+    expected_cost = usage_cost_estimate(100, 50, 0.30, 1.20)
+    assert usage["provider_calls"] == 1
+    assert usage["known_usage_calls"] == 1
+    assert usage["unknown_usage_calls"] == 0
+    assert Decimal(usage["estimated_cost_usd"]) == expected_cost
+    assert Decimal(usage["known_usage_cost_estimate_usd"]) == expected_cost
+    assert Decimal(usage["unknown_reserved_usd"]) == 0
+    assert Decimal(usage["reserved_upper_usd"]) > expected_cost
+    assert (usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]) == (100, 50, 150)
+    captured_blob = json.dumps([payload for _, payload, _ in ctx.captures], ensure_ascii=False, default=str)
+    assert secret not in captured_blob
+    assert any(name.startswith("request-") for name, _, _ in ctx.captures)
+    assert any(name.startswith("response-") for name, _, _ in ctx.captures)
+    event_names = [name for name, _ in ctx.events]
+    assert "call.started" in event_names and "call.completed" in event_names
+    # The reservation carries frozen input/output rates, so ocr_run_reserve must ignore it.
+    from company_bid.platform.tender_ocr import ocr_run_reserve
+
+    ctx.state["call_budget"] = {
+        "max_run_usd": "2.50", "max_run_calls": 5,
+        "reserved_upper_usd": str(reserve["estimated_upper_usd"]),
+        "reservation_count": 1,
+        "reservations": [{
+            "call_id": reserve["call_id"], "call_attempt": 1,
+            "estimated_upper_usd": str(reserve["estimated_upper_usd"]),
+            "node_key": "SEMI_FINISHED", "node_attempt_id": "attempt-1",
+            "input_usd_per_million": str(reserve["input_usd_per_million"]),
+            "output_usd_per_million": str(reserve["output_usd_per_million"]),
+            "settlement_status": "reserved_unknown_actual_cost",
+        }],
+    }
+    assert ocr_run_reserve(ctx) == Decimal(0)
+    # Cache hit makes zero provider/billing/capture calls.
+    ctx2 = _FakePlatformContext(tmp_path)
+    usage2 = {}
+    cached = tfr.classify_tender_bundle_roles(
+        files, backend="deepseek", credential=lambda: secret, cache_dir=tmp_path / "cache",
+        billing_ctx=ctx2, guard=lambda: None, usage_out=usage2,
+    )
+    assert cached["classification_source"] == "llm_cached"
+    assert len(http_calls) == 1
+    assert ctx2.reserve_calls == [] and ctx2.captures == [] and ctx2.events == []
+    assert usage2["provider_calls"] == 0
+
+
+def test_platform_billing_failure_keeps_reservation_and_never_retries(tmp_path: Path, monkeypatch):
+    ctx = _FakePlatformContext(tmp_path)
+    secret = "platform-secret-value"
+    attempts = []
+
+    def broken(*_a):
+        attempts.append(1)
+        raise TimeoutError("simulated timeout")
+
+    monkeypatch.setattr(provider, "http_request", broken)
+    usage = {}
+    result = tfr.classify_tender_bundle_roles(
+        _multi_files(), backend="deepseek", credential=lambda: secret,
+        billing_ctx=ctx, guard=lambda: None, usage_out=usage,
+    )
+    assert result["classification_source"] == "fallback_after_error"
+    assert len(attempts) == 1
+    assert len(ctx.reserve_calls) == 1
+    assert ctx.settle_calls == []
+    assert usage["provider_calls"] == 1
+    assert usage["known_usage_calls"] == 0
+    assert usage["unknown_usage_calls"] == 1
+    assert Decimal(usage["unknown_reserved_usd"]) > 0
+    assert Decimal(usage["estimated_cost_usd"]) == Decimal(usage["unknown_reserved_usd"])
+    captured_blob = json.dumps([payload for _, payload, _ in ctx.captures], ensure_ascii=False, default=str)
+    assert secret not in captured_blob
+    assert any(name.startswith("failure-") for name, _, _ in ctx.captures)
+    assert any(name == "call.failed" for name, _ in ctx.events)
+
+
+def test_platform_billing_platform_failures_propagate_and_unregistered_http_blocked(tmp_path: Path, monkeypatch):
+    files = _multi_files()
+    http_calls = []
+    monkeypatch.setattr(provider, "http_request", lambda *_a: http_calls.append(1))
+
+    ctx = _FakePlatformContext(tmp_path, fail_capture_prefix="request-")
+    try:
+        tfr.classify_tender_bundle_roles(files, backend="deepseek", credential=lambda: "secret", billing_ctx=ctx)
+        raise AssertionError("diagnostics failure must raise")
+    except provider.ProviderFailure as exc:
+        assert exc.code == "DIAGNOSTICS_CAPTURE_FAILED"
+    assert http_calls == [] and ctx.reserve_calls == []
+
+    budget_ctx = _FakePlatformContext(tmp_path, reserve_error=ProviderBudgetError("budget"))
+    try:
+        tfr.classify_tender_bundle_roles(files, backend="deepseek", credential=lambda: "secret", billing_ctx=budget_ctx)
+        raise AssertionError("budget failure must raise")
+    except ProviderBudgetError:
+        pass
+    assert http_calls == []
+
+    lease_ctx = _FakePlatformContext(tmp_path)
+
+    def lease_fail():
+        raise provider.ProviderFailure("LEASE_LOST")
+
+    try:
+        tfr.classify_tender_bundle_roles(files, backend="deepseek", credential=lambda: "secret",
+                                         billing_ctx=lease_ctx, guard=lease_fail)
+        raise AssertionError("lease failure must raise")
+    except provider.ProviderFailure as exc:
+        assert exc.code == "LEASE_LOST"
+    assert http_calls == [] and lease_ctx.reserve_calls == []
+
+    try:
+        tfr.classify_tender_bundle_roles(files, backend="deepseek", credential=lambda: "secret",
+                                         billing_ctx=SimpleNamespace())
+        raise AssertionError("missing billing facilities must raise")
+    except provider.ProviderFailure as exc:
+        assert exc.code == "SEMI_FINISHED_TENDER_FILE_ROLES_BILLING_REQUIRED"
+    assert http_calls == []
+
+    fallback = tfr.classify_tender_bundle_roles(files, backend="deepseek", credential=lambda: "secret")
+    assert fallback["classification_source"] == "fallback_no_billing"
+    assert http_calls == []
+
+
+def test_single_file_and_offline_make_zero_billing_calls(tmp_path: Path):
+    ctx = _FakePlatformContext(tmp_path)
+    single = tfr.classify_tender_bundle_roles(
+        _multi_files()[:1], backend="deepseek", credential=lambda: "secret", billing_ctx=ctx,
+    )
+    assert single["classification_source"] == "single_file"
+    offline = tfr.classify_tender_bundle_roles(
+        _multi_files(), backend="offline", credential=lambda: "secret", billing_ctx=ctx,
+    )
+    assert offline["classification_source"] == "structural_fallback"
+    assert ctx.reserve_calls == [] and ctx.captures == [] and ctx.events == []

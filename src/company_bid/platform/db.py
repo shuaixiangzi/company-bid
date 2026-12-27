@@ -589,7 +589,10 @@ class Database:
             ocr = connection.execute("""SELECT call_id, node_attempt_id, estimated_upper_usd, transport_status
                 FROM provider_call_attempts WHERE run_id = %s AND call_kind = 'ocr'
                 AND simulated IS FALSE AND transport_started_at IS NOT NULL""", (run_id,)).fetchall()
-            return sdk, ocr
+            classified = connection.execute("""SELECT known_usage_cost_estimate_usd, settlement_status
+                FROM provider_call_attempts WHERE run_id = %s AND call_kind = 'model'
+                AND simulated IS FALSE AND transport_started_at IS NOT NULL""", (run_id,)).fetchall()
+            return sdk, ocr, classified
 
     def tender_ocr_origin(self, claim, run_id, call_id):
         """Locate the sealed journal of a completed real OCR dispatch in this project."""

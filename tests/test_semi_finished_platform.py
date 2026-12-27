@@ -15,6 +15,19 @@ from test_m2_platform import _command, _login, _project, _schema, _view, _worker
 from test_m3_platform import _pdf, _upload
 
 
+@pytest.fixture(autouse=True)
+def _offline_tender_role_classification(monkeypatch):
+    from company_bid.platform import tender_file_roles
+
+    original = tender_file_roles.classify_tender_bundle_roles
+
+    def offline(files, **kwargs):
+        kwargs["backend"] = "offline"
+        return original(files, **kwargs)
+
+    monkeypatch.setattr(tender_file_roles, "classify_tender_bundle_roles", offline)
+
+
 def start(owner, project, *, key=None):
     uploaded = _upload(owner, project, "procurement.pdf", _pdf())
     assert uploaded.status_code == 201
@@ -121,6 +134,7 @@ def test_project_decisions_require_the_owned_tender_and_stay_private(web):
 
 
 def test_failed_detail_reconciles_model_and_ocr_without_exposing_receipts(web, monkeypatch):
+    from company_bid.deepseek_pricing import DEEPSEEK_PRICING_SOURCE, OCR_PAGE_PRICE_CNY, legacy_usd_to_peak_cny
     from company_bid.platform import semi_finished_runner
     from company_bid.platform.semi_finished_progress import write_milestone
     from company_bid.provider import ProviderFailure
@@ -157,16 +171,40 @@ def test_failed_detail_reconciles_model_and_ocr_without_exposing_receipts(web, m
                          (run_id, call, attempt, call == simulated, status))
     detail = _view(owner, route)
     assert detail["status"] == "failed"
+    model_cny = legacy_usd_to_peak_cny(Decimal("0.031")) or Decimal(0)
     assert detail["semi_finished_costs"] == {
-        "model_settled_usd": "0.031", "ocr_billed_pages": 1, "ocr_estimated_cny": "0.15",
-        "ocr_reserved_usd": "0.04", "ocr_unconfirmed_calls": 1,
+        "currency": "CNY",
+        "pricing_source": DEEPSEEK_PRICING_SOURCE,
+        "pricing_basis": "legacy_peak_conversion",
+        "model_settled_usd": "0.031",
+        "model_settled_cny": str(model_cny),
+        "model_peak_cny": str(model_cny),
+        "off_peak_saved_cny": "0",
+        "cache_saved_cny": "0",
+        "peak_calls": 0,
+        "off_peak_calls": 0,
+        "ocr_billed_pages": 1,
+        "ocr_estimated_cny": "0.15",
+        "ocr_reserved_cny": str(OCR_PAGE_PRICE_CNY * 2),
+        "ocr_reserved_usd": "0.04",
+        "ocr_unconfirmed_calls": 1,
+        "total_settled_cny": str(model_cny + Decimal("0.15")),
     }
     assert detail["semi_finished_progress"]["ocr_source_title"] == "技术规范书.pdf"
     assert detail["semi_finished_progress"]["ocr_page"] == 10
     assert "receipt-canary" not in str(detail) and other.get(route).status_code == 404
     with _schema(db) as conn:
         conn.execute("UPDATE sdk_budget_reservations SET settled_usd=NULL WHERE run_id=%s", (run_id,))
-    assert _view(owner, route)["semi_finished_costs"]["model_settled_usd"] is None
+    unsettled = _view(owner, route)["semi_finished_costs"]
+    assert unsettled["model_settled_usd"] is None
+    assert unsettled["model_settled_cny"] is None
+    assert unsettled["model_peak_cny"] is None
+    assert unsettled["off_peak_saved_cny"] is None
+    assert unsettled["cache_saved_cny"] is None
+    assert unsettled["total_settled_cny"] is None
+    assert unsettled["pricing_basis"] == "unsettled"
+    assert unsettled["ocr_billed_pages"] == 1 and unsettled["ocr_estimated_cny"] == "0.15"
+    assert unsettled["ocr_reserved_cny"] == str(OCR_PAGE_PRICE_CNY * 2)
 
 
 def test_sdk_reserves_once_under_shared_ceiling_without_dispatch(web, monkeypatch):

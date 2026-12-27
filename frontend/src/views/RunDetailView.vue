@@ -113,6 +113,12 @@ const checklistTabBadge = computed<{ text: string; tone: string }>(() => {
   }
   const p0Count = semiFinishedSummary.value?.priority_counts?.P0 ?? 0;
   if (hasPriorityDetails.value && totalDetailItems.value > 0) {
+    if (unaccountedHighRiskCount.value > 0) {
+      return {
+        text: `${doneDetailItems.value}/${totalDetailItems.value} · 高危未入清单 ${unaccountedHighRiskCount.value}`,
+        tone: 'danger',
+      };
+    }
     if (doneDetailItems.value >= totalDetailItems.value) {
       return { text: '已全部核对', tone: 'success' };
     }
@@ -279,6 +285,17 @@ const guardrailWarningItems = computed(
 const guardrailWarningCounts = computed(
   () => semiFinishedSummary.value?.guardrail_warnings?.tier_counts ?? {},
 );
+const guardrailHighRiskCount = computed(() => {
+  const reported = guardrailWarningCounts.value.soft_high_risk;
+  if (typeof reported === 'number') return reported;
+  return guardrailWarningItems.value.filter((item) => item.tier === 'soft_high_risk').length;
+});
+const unaccountedHighRiskCount = computed(() => {
+  const highRisk = guardrailHighRiskCount.value;
+  if (highRisk <= 0) return 0;
+  const p0Items = priorityDetails.value?.sections?.P0?.items?.length ?? 0;
+  return Math.max(0, highRisk - p0Items);
+});
 const canRepublishDraft = computed(
   () =>
     Boolean(
@@ -287,6 +304,12 @@ const canRepublishDraft = computed(
         (run.value?.status === 'failed' || run.value?.status === 'cancelled') &&
         run.value?.semi_finished_republish_available,
     ),
+);
+const isTimeoutDraftRecovery = computed(
+  () =>
+    run.value?.status === 'failed' &&
+    run.value?.error_code === 'SEMI_FINISHED_TIME_LIMIT' &&
+    canRepublishDraft.value,
 );
 const semiFinishedErrorMessages: Record<string, string> = {
   SEMI_FINISHED_TENDER_OCR_RECOVERY_REQUIRED: OCR_RECOVERY_REQUIRED_MESSAGE,
@@ -305,7 +328,7 @@ const semiFinishedErrorMessages: Record<string, string> = {
   SEMI_FINISHED_SDK_CONTEXT_LIMIT: '本轮标书内容与工具上下文已达到单次模型上下文保护上限，任务已安全停止；请点击下方“从断点继续 AI 续写”在全新上下文中补齐剩余章节。',
   SEMI_FINISHED_REFRESH_PREFLIGHT_FAILED: '制作前的 WPS 检查失败，请检查服务的运行账号和 WPS 安装。',
   SEMI_FINISHED_REFRESH_INVALID: 'Word 自动目录与页码刷新校验未通过，请查看日志排查后重试。',
-  SEMI_FINISHED_TIME_LIMIT: '本次制作已超过单次最长耗时限制，任务已安全停止；如已保存部分章节，可点击下方“从断点继续 AI 续写”继续完成。',
+  SEMI_FINISHED_TIME_LIMIT: '本次制作已超过单次最长耗时限制，任务已安全停止；已保留草稿时请先点击“先零费用重发草稿”（不重跑模型），若仍有缺项可再从断点 AI 续写。',
   SEMI_FINISHED_TENDER_NATIVE_TEXT_REQUIRED: '招标文件包含扫描页，当前离线校验模式无法识别扫描图，请切换为正式生成模式。',
   SEMI_FINISHED_ARCHIVE_EMBEDDING_INTEGRITY: '企业资料向量快照与冻结资料分组不一致，任务已安全停止；请联系管理员重建企业资料索引后重试。',
   RUN_BUDGET_ESTIMATED_USD: '当前运行预算不足，任务已安全停止。',
@@ -1024,31 +1047,58 @@ onBeforeUnmount(() => {
         >
           {{ run.cancel_requested_at ? '取消中…' : '取消任务' }}
         </button>
-        <button
-          v-if="canRepublishDraft && run.backend === 'deepseek'"
-          type="button"
-          class="btn btn-primary"
-          data-testid="continue-draft-btn"
-          :disabled="republishing"
-          @click="handleRepublish(false, 'ai_continue')"
-        >
-          <span v-if="republishing" class="spinner" />
-          <Icon v-else name="play" :size="15" />
-          <span>从断点继续 AI 续写</span>
-        </button>
-        <button
-          v-if="canRepublishDraft"
-          type="button"
-          class="btn"
-          :class="run.backend === 'deepseek' ? 'btn-secondary' : 'btn-primary'"
-          data-testid="republish-run-btn"
-          :disabled="republishing"
-          @click="handleRepublish(false)"
-        >
-          <span v-if="republishing" class="spinner" />
-          <Icon v-else name="refresh" :size="15" />
-          <span>基于现有草稿免费重发</span>
-        </button>
+        <template v-if="canRepublishDraft && isTimeoutDraftRecovery">
+          <button
+            type="button"
+            class="btn btn-primary"
+            data-testid="republish-run-btn"
+            :disabled="republishing"
+            @click="handleRepublish(false)"
+          >
+            <span v-if="republishing" class="spinner" />
+            <Icon v-else name="refresh" :size="15" />
+            <span>先零费用重发草稿（不重跑模型）</span>
+          </button>
+          <button
+            v-if="run.backend === 'deepseek'"
+            type="button"
+            class="btn btn-secondary"
+            data-testid="continue-draft-btn"
+            :disabled="republishing"
+            @click="handleRepublish(false, 'ai_continue')"
+          >
+            <span v-if="republishing" class="spinner" />
+            <Icon v-else name="play" :size="15" />
+            <span>从断点继续 AI 续写（失败可续写，需调用模型）</span>
+          </button>
+        </template>
+        <template v-else>
+          <button
+            v-if="canRepublishDraft && run.backend === 'deepseek'"
+            type="button"
+            class="btn btn-primary"
+            data-testid="continue-draft-btn"
+            :disabled="republishing"
+            @click="handleRepublish(false, 'ai_continue')"
+          >
+            <span v-if="republishing" class="spinner" />
+            <Icon v-else name="play" :size="15" />
+            <span>从断点继续 AI 续写</span>
+          </button>
+          <button
+            v-if="canRepublishDraft"
+            type="button"
+            class="btn"
+            :class="run.backend === 'deepseek' ? 'btn-secondary' : 'btn-primary'"
+            data-testid="republish-run-btn"
+            :disabled="republishing"
+            @click="handleRepublish(false)"
+          >
+            <span v-if="republishing" class="spinner" />
+            <Icon v-else name="refresh" :size="15" />
+            <span>基于现有草稿免费重发</span>
+          </button>
+        </template>
         <button
           v-if="isOwner && !isSemiFinished && run.status === 'failed'"
           type="button"
@@ -1135,30 +1185,59 @@ onBeforeUnmount(() => {
             扫描来源《{{ semiProgress.ocr_source_title }}》物理第 {{ semiProgress.ocr_page }} 页
           </div>
           <div v-if="canRepublishDraft" style="margin-top: 8px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
-            <button
-              v-if="run.backend === 'deepseek'"
-              type="button"
-              class="btn btn-primary btn-sm"
-              :disabled="republishing"
-              @click="handleRepublish(false, 'ai_continue')"
-            >
-              <span v-if="republishing" class="spinner" />
-              <span>从断点继续 AI 续写（免重跑 OCR）</span>
-            </button>
-            <button
-              type="button"
-              class="btn btn-sm"
-              :class="run.backend === 'deepseek' ? 'btn-secondary' : 'btn-primary'"
-              :disabled="republishing"
-              @click="handleRepublish(false)"
-            >
-              <span v-if="republishing" class="spinner" />
-              <span>基于现有草稿免费重发</span>
-            </button>
-            <span style="font-size: 12px; opacity: 0.9">
-              已保留 {{ run.semi_finished_republish_draft?.bid_chapters ?? 0 }} 章主稿与
-              {{ run.semi_finished_republish_draft?.issues_chapters ?? 0 }} 节清单；可继续 AI 补齐剩余章节，或零费用直接保底出稿。
-            </span>
+            <template v-if="isTimeoutDraftRecovery">
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                data-testid="banner-republish-run-btn"
+                :disabled="republishing"
+                @click="handleRepublish(false)"
+              >
+                <span v-if="republishing" class="spinner" />
+                <span>先零费用重发草稿（不重跑模型）</span>
+              </button>
+              <button
+                v-if="run.backend === 'deepseek'"
+                type="button"
+                class="btn btn-secondary btn-sm"
+                data-testid="banner-continue-draft-btn"
+                :disabled="republishing"
+                @click="handleRepublish(false, 'ai_continue')"
+              >
+                <span v-if="republishing" class="spinner" />
+                <span>从断点继续 AI 续写（失败可续写，需调用模型）</span>
+              </button>
+              <span style="font-size: 12px; opacity: 0.9">
+                已保留 {{ run.semi_finished_republish_draft?.bid_chapters ?? 0 }} 章主稿与
+                {{ run.semi_finished_republish_draft?.issues_chapters ?? 0 }} 节清单；请先零费用重发草稿（不重跑模型），若仍有缺项可再从断点 AI 续写。
+              </span>
+            </template>
+            <template v-else>
+              <button
+                v-if="run.backend === 'deepseek'"
+                type="button"
+                class="btn btn-primary btn-sm"
+                :disabled="republishing"
+                @click="handleRepublish(false, 'ai_continue')"
+              >
+                <span v-if="republishing" class="spinner" />
+                <span>从断点继续 AI 续写（免重跑 OCR）</span>
+              </button>
+              <button
+                type="button"
+                class="btn btn-sm"
+                :class="run.backend === 'deepseek' ? 'btn-secondary' : 'btn-primary'"
+                :disabled="republishing"
+                @click="handleRepublish(false)"
+              >
+                <span v-if="republishing" class="spinner" />
+                <span>基于现有草稿免费重发</span>
+              </button>
+              <span style="font-size: 12px; opacity: 0.9">
+                已保留 {{ run.semi_finished_republish_draft?.bid_chapters ?? 0 }} 章主稿与
+                {{ run.semi_finished_republish_draft?.issues_chapters ?? 0 }} 节清单；可继续 AI 补齐剩余章节，或零费用直接保底出稿。
+              </span>
+            </template>
           </div>
         </div>
       </div>

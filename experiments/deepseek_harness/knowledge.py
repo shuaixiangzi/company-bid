@@ -239,11 +239,23 @@ def _unread_ocr_by_source(rows, pdf_sources, main_id):
     return indexed
 
 
+def _pdf_reading_policy(pdf):
+    from company_bid.platform.tender_ocr import PDF_READING_POLICY_CURRENT, PDF_READING_POLICY_LEGACY
+
+    if "pdf_reading_policy" not in pdf:
+        return PDF_READING_POLICY_LEGACY
+    policy = pdf["pdf_reading_policy"]
+    if policy not in {PDF_READING_POLICY_LEGACY, PDF_READING_POLICY_CURRENT}:
+        raise EvidenceError("冻结招标 PDF 阅读策略版本未知。")
+    return policy
+
+
 def verify_tender_pdf(pdf, data, ocr_pages, *, unread_pages=None, symbol_counts=None):
     """Verify scan coverage and reproduction of each authenticated page image."""
     from company_bid.platform.tender_ocr import pdf_pages
     from company_bid.provider import ProviderFailure
 
+    reading_version = _pdf_reading_policy(pdf)
     required = pdf.get("role", "tender") == "tender"
     ordinary_texts = []
     unread_pages = unread_pages or {}
@@ -254,7 +266,8 @@ def verify_tender_pdf(pdf, data, ocr_pages, *, unread_pages=None, symbol_counts=
     scan_pages = ocr_pages | unread_pages
     rotations = {page: row["rotate_cw"] for page, row in ocr_pages.items() if "rotate_cw" in row}
     try:
-        with pdf_pages(data, lambda: None, render=set(scan_pages), rotations=rotations) as (total, pages):
+        with pdf_pages(data, lambda: None, render=set(scan_pages), rotations=rotations,
+                       reading_version=reading_version) as (total, pages):
             if any(not 1 <= page <= total for page in scan_pages):
                 raise EvidenceError("冻结招标 OCR 物理页超出原件范围。")
             for page in pages:

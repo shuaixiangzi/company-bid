@@ -117,15 +117,32 @@ def _native_symbols(text: str) -> tuple[str, int]:
     return text, 0
 
 
-def _classify_pdf_page(page) -> tuple[str, bool, int, bool]:
+PDF_READING_POLICY_LEGACY = "tender-pdf-reading.v1"
+PDF_READING_POLICY_CURRENT = "tender-pdf-reading.v2"
+_PDF_READING_POLICIES = frozenset({PDF_READING_POLICY_LEGACY, PDF_READING_POLICY_CURRENT})
+
+
+def _classify_pdf_page(
+    page, *, reading_version: str = PDF_READING_POLICY_CURRENT
+) -> tuple[str, bool, int, bool]:
+    if reading_version not in _PDF_READING_POLICIES:
+        raise ProviderFailure("SEMI_FINISHED_TENDER_PDF_READING_POLICY_UNKNOWN")
     text_page = page.get_textpage()
     try:
         raw = text_page.get_text_bounded().strip()
     finally:
         text_page.close()
     text, symbol_count = _native_symbols(raw)
-    if not symbol_count and _usable_native(text):
-        return text, False, 0, False
+    usable_native = _usable_native(text)
+    legacy = reading_version == PDF_READING_POLICY_LEGACY
+    # Historical manifests froze the pre-scan-aware rule: any usable native text
+    # without PUA symbols wins before image analysis. New reads keep substantial
+    # or normalized-symbol native text and otherwise test the large-image rule.
+    if legacy:
+        if not symbol_count and usable_native:
+            return text, False, 0, False
+    elif usable_native and (symbol_count or sum(c.isalnum() for c in text) >= 24):
+        return text, False, symbol_count, False
     width, height = page.get_size()
     if not all(math.isfinite(value) and value > 0 for value in (width, height)):
         raise ProviderFailure("SEMI_FINISHED_TENDER_PDF_INVALID")
@@ -135,8 +152,14 @@ def _classify_pdf_page(page) -> tuple[str, bool, int, bool]:
         coverage += max(0, min(width, right) - max(0, left)) * max(0, min(height, top) - max(0, bottom))
         if coverage >= 0.20 * width * height:
             return raw, True, 0, False
-    if symbol_count:
-        return text, False, symbol_count, False
+    if legacy:
+        if symbol_count:
+            return text, False, symbol_count, False
+    else:
+        if usable_native:
+            return text, False, 0, False
+        if symbol_count:
+            return text, False, symbol_count, False
     # An empty extraction is not a blank page if PDFium found painted content.
     # For a bare page number, require that there be no non-text objects.
     if not text:
@@ -149,7 +172,7 @@ def _classify_pdf_page(page) -> tuple[str, bool, int, bool]:
 
 def pdf_page_reading(page) -> tuple[str, bool]:
     """Return stripped native text and whether a large image must be transcribed."""
-    text, image_only, _, _ = _classify_pdf_page(page)
+    text, image_only, _, _ = _classify_pdf_page(page, reading_version=PDF_READING_POLICY_LEGACY)
     return text, image_only
 
 
@@ -193,8 +216,11 @@ class Page:
 
 
 @contextmanager
-def pdf_pages(path, guard, *, render: bool | set[int], rotations: dict[int, int] | None = None, on_page=None):
+def pdf_pages(path, guard, *, render: bool | set[int], rotations: dict[int, int] | None = None,
+              on_page=None, reading_version: str = PDF_READING_POLICY_CURRENT):
     """Hold PDFium's lock for local operations only, leaving it free during traffic."""
+    if reading_version not in _PDF_READING_POLICIES:
+        raise ProviderFailure("SEMI_FINISHED_TENDER_PDF_READING_POLICY_UNKNOWN")
     pdf = None
     try:
         try:
@@ -221,21 +247,81 @@ def pdf_pages(path, guard, *, render: bool | set[int], rotations: dict[int, int]
                     with _PDF_LOCK:
                         page = pdf[index]
                         try:
-                            text, image_only, symbol_count, blank = _classify_pdf_page(page)
+                            text, image_only, symbol_count, blank = _classify_pdf_page(
+                                page, reading_version=reading_version)
                             should_render = render is True or isinstance(render, set) and number in render
                             png = render_png(page, rotate_cw=rotations.get(number, 0)) if image_only and should_render else None
                         finally:
                             page.close()
                 except (OSError, ValueError, pdfium.PdfiumError):
                     raise ProviderFailure("SEMI_FINISHED_TENDER_PDF_INVALID") from None
-                yield Page(number, _usable_native(text), image_only, png, text if _usable_native(text) else "",
-                           symbol_count, blank)
+                native = _usable_native(text) and not image_only
+                yield Page(number, native, image_only, png, text if native else "", symbol_count, blank)
 
         yield count, pages()
     finally:
         if pdf is not None:
             with _PDF_LOCK:
                 pdf.close()
+
+
+def is_plain_scan_placeholder(path, page_number, *, guard=lambda: None) -> bool:
+    """Prove a page is only one text-free solid-colour bitmap plus a page number.
+
+    Any ambiguity (extra objects, paths, other text, undecodable image) returns
+    False so callers stop instead of assuming the unread page is inert.
+    """
+    if type(page_number) is not int or page_number < 1:
+        return False
+    guard()
+    try:
+        with _PDF_LOCK:
+            pdf = pdfium.PdfDocument(path)
+            try:
+                if page_number > len(pdf):
+                    return False
+                page = pdf[page_number - 1]
+                try:
+                    guard()
+                    text_page = page.get_textpage()
+                    try:
+                        raw = text_page.get_text_bounded().strip()
+                    finally:
+                        text_page.close()
+                    if not raw or _PAGE_NUMBER.fullmatch(raw) is None:
+                        return False
+                    objects = list(page.get_objects())
+                    images = [obj for obj in objects if obj.type == FPDF_PAGEOBJ_IMAGE]
+                    if len(images) != 1 or any(
+                            obj.type not in {FPDF_PAGEOBJ_IMAGE, pdfium.raw.FPDF_PAGEOBJ_TEXT}
+                            for obj in objects):
+                        return False
+                    image = images[0]
+                    width, height = image.get_px_size()
+                    if not all(type(value) is int and value > 0 for value in (width, height)):
+                        return False
+                    if (width > official.MAX_IMAGE_DIMENSION or height > official.MAX_IMAGE_DIMENSION
+                            or width * height > official.MAX_IMAGE_PIXELS):
+                        return False
+                    guard()
+                    bitmap = image.get_bitmap(render=False)
+                    try:
+                        with bitmap.to_pil() as image:
+                            rgba = image.convert("RGBA")
+                            try:
+                                return all(low == high for low, high in rgba.getextrema())
+                            finally:
+                                rgba.close()
+                    finally:
+                        bitmap.close()
+                finally:
+                    page.close()
+            finally:
+                pdf.close()
+    except ProviderFailure:
+        raise
+    except (OSError, ValueError, pdfium.PdfiumError, AttributeError):
+        return False
 
 
 def _verify_source(row, store):

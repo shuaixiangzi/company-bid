@@ -34,6 +34,19 @@ from test_m3_platform import _upload
 from test_semi_finished_tender_ocr import _reply, _scan_pdf
 
 
+@pytest.fixture(autouse=True)
+def _offline_tender_role_classification(monkeypatch):
+    from company_bid.platform import tender_file_roles
+
+    original = tender_file_roles.classify_tender_bundle_roles
+
+    def offline(files, **kwargs):
+        kwargs["backend"] = "offline"
+        return original(files, **kwargs)
+
+    monkeypatch.setattr(tender_file_roles, "classify_tender_bundle_roles", offline)
+
+
 _INVALID = "SEMI_FINISHED_TENDER_OCR_OVERRIDE_INVALID"
 _FAILED = "SEMI_FINISHED_TENDER_OCR_FAILED"
 _TRUNCATED = "MATERIAL_OCR_OUTPUT_INCOMPLETE"
@@ -187,9 +200,11 @@ def _cache(case):
 def _deterministic_sdk(monkeypatch):
     freezes = []
 
-    def publish(ctx, work, binding, output, _harness, env, _budget, guard, deadline, *, credential, ocr_reserved):
+    def publish(ctx, work, binding, output, _harness, env, _budget, guard, deadline, *, credential, ocr_reserved,
+                wps_available=True, wps_degraded_reason=None):
         assert credential == "only-synthetic-ocr-key"
         assert ocr_reserved >= Decimal(0)
+        assert wps_available is True and wps_degraded_reason is None
         manifest = json.loads(Path(binding["path"]).read_bytes())
         transcript = Path(manifest["tender_ocr"]["path"]).read_bytes()
         assert manifest["tender_ocr"]["sha256"] == sha256(transcript).hexdigest()

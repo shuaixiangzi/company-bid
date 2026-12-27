@@ -761,3 +761,225 @@ def test_draft_needs_host_publish_and_rescue_flows(tmp_path, monkeypatch):
             ctx, tmp_path, str(tmp_path / "m.json"), output, "fallback", {}, tmp_path, store, "w" * 24,
             lambda: None, time.monotonic() + 30, allow_degraded=True,
         )
+
+
+def _wall_clock_summary(**overrides):
+    return {
+        "reconciled": True, "over_reservation": False, "completed_turn": False,
+        "estimated_cost_usd": 0.02, "maximum_admission_usd": 0.04, "provider_calls": 2,
+        "known_usage_calls": 2, "unknown_usage_calls": 0, "unbilled_transient_calls": 0,
+        "ambiguous_transient_calls": 0, "transient_retry_calls": 0,
+        "in_flight_calls": 0, "unreserved_calls": 0, "unstarted_reservations": 0,
+        "budget_stop_reason": "wall_clock", "ledger_mismatch": False, "turn_error_code": None,
+        **overrides,
+    }
+
+
+def _sdk_budget_context(tmp_path, sdk):
+    store = LocalStore(tmp_path)
+    run_id = uuid4().hex
+    store.run_dir(run_id).mkdir(parents=True)
+    events = []
+    store.claim = object()
+    store.quota = SimpleNamespace(db=SimpleNamespace(
+        reserve_sdk_budget=lambda claim, cost: events.append(("reserved", claim, cost)),
+        settle_sdk_budget=lambda claim, cost: events.append(("settled", claim, cost)),
+    ))
+    ctx = SimpleNamespace(executor=SimpleNamespace(store=store), run_id=run_id,
+                          attempt_id="attempt-one", execution_config={"semi_finished_sdk": sdk})
+    return store, ctx, events
+
+
+def test_sdk_meter_stops_before_process_deadline_for_verified_wall_clock_settlement(tmp_path, monkeypatch):
+    sdk = {"node": str(tmp_path / "node.exe"), "cli": str(tmp_path / "bin.js")}
+    store, ctx, budget_events = _sdk_budget_context(tmp_path, sdk)
+    work = tmp_path / "wall-clock-settled"
+    work.mkdir()
+    calls = []
+
+    def child(_command, **options):
+        calls.append(bool(options.get("gated")))
+        if options.get("gated"):
+            return 1
+        options["stdout_path"].write_text(json.dumps(_wall_clock_summary()), encoding="utf-8")
+        return 0
+
+    monkeypatch.setattr(runner, "sdk_configuration", lambda: sdk)
+    monkeypatch.setattr(runner, "run_process", child)
+    monkeypatch.setattr(runner, "work_slot", lambda *_args, **_kwargs: nullcontext())
+    deadline = time.monotonic() + 120
+    budget = RunBudget.from_dict({"max_model_calls": 3, "max_estimated_usd": "2.00",
+                                  "max_execution_seconds": 60})
+    with pytest.raises(runner._TimeLimitDraftSettled, match="SEMI_FINISHED_TIME_LIMIT"):
+        runner._sdk_runner(ctx, work, {"path": "manifest.json"}, work / "draft", runner.harness_dir(),
+                           {}, budget, lambda: None, deadline, credential="synthetic-only")
+    assert calls == [True, False]
+    meter = json.loads((work / "meter-config.private.json").read_bytes())
+    total_deadline_ms = int((time.time() + max(0.0, deadline - time.monotonic())) * 1000)
+    assert 15_000 <= total_deadline_ms - meter["deadline"] <= 30_000
+    assert meter["max_calls"] == 3 and meter["limit_nanos"] == 1_000_000_000
+    assert budget_events == [("reserved", store.claim, Decimal("1.00")),
+                             ("settled", store.claim, Decimal("0.02"))]
+    assert not (work / "settlement-conservative.private.json").exists()
+
+
+def test_verified_wall_clock_stop_publishes_saved_draft_strictly_once(tmp_path, monkeypatch):
+    import sqlite3
+
+    store = LocalStore(tmp_path)
+    ctx = SimpleNamespace(
+        executor=SimpleNamespace(store=store),
+        execution_config={
+            "platform_model_backend": "deepseek",
+            "semi_finished_sdk": {"synthetic": True},
+            "platform_budget": {"max_model_calls": 3, "max_estimated_usd": "2.00",
+                                "max_execution_seconds": 120},
+        },
+        run_id="a" * 32,
+        attempt_id="b" * 32,
+        store_bytes=lambda name, blob, media: {"name": name, "sha256": sha256(blob).hexdigest()},
+    )
+    manifest_file = tmp_path / "manifest.json"
+    manifest_file.write_text(json.dumps({"unread_supplements": []}), encoding="utf-8")
+    ocr = dict.fromkeys((
+        "ocr_calls", "ocr_cache_hits", "simulated_ocr_calls", "simulated_ocr_cache_hits",
+        "native_text_pages", "pua_symbol_pages", "pua_symbol_count", "blank_pages",
+        "unread_native_pages", "ocr_read_pages", "ocr_unread_pages", "project_pages_total",
+        "project_ocr_total", "tender_docx_blocks_total", "tender_xlsx_sheets_total",
+    ), 0)
+    preview = runner._harness_module("preview")
+    monkeypatch.setattr(runner, "_verify_sdk_configuration", lambda _ctx: {"synthetic": True})
+    monkeypatch.setattr(runner, "_credential", lambda: "synthetic-only")
+    monkeypatch.setattr(runner, "_environment", lambda _harness: {})
+    monkeypatch.setattr(runner, "package_index_class", lambda: None)
+    monkeypatch.setattr(preview, "preflight_wps", lambda: None)
+    monkeypatch.setattr(runner, "freeze_inputs", lambda *_args, **_kwargs: (
+        {"path": str(manifest_file), "sha256": "e" * 64}, "测试项目", ocr))
+    monkeypatch.setattr(runner, "ocr_run_reserve", lambda _ctx: Decimal(0))
+
+    def fake_sdk(_ctx, _work, _manifest, output, *_args, **_kwargs):
+        output.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(str(output / "draft.sqlite"))
+        con.execute("CREATE TABLE chapters(role TEXT,key TEXT,position INTEGER,body TEXT,rev INTEGER,"
+                    "PRIMARY KEY(role,key))")
+        con.execute("INSERT INTO chapters VALUES ('bid','cover',1,'{}',1)")
+        con.execute("INSERT INTO chapters VALUES ('issues','intro',1,'{}',1)")
+        con.commit()
+        con.close()
+        raise runner._TimeLimitDraftSettled({
+            "provider_calls": 2, "known_usage_calls": 2, "unknown_usage_calls": 0,
+            "estimated_cost_usd": 0.02, "known_usage_cost_estimate_usd": 0.02, "unknown_reserved_usd": 0,
+        })
+
+    host_calls = []
+
+    def fake_host_publish(*args, **kwargs):
+        host_calls.append({"args": args, "kwargs": kwargs})
+        return {"version": "c" * 64, "guardrail_mode": "strict"}
+
+    release_calls = []
+
+    def fake_official_release(_output, _manifest_sha, **kwargs):
+        release_calls.append(kwargs)
+        return "c" * 64, {"bid_docx": b"bid", "issues_docx": b"issues"}, {
+            "status": "refreshed", "source_sha256": "d" * 64, "delivered_sha256": "d" * 64,
+        }
+
+    monkeypatch.setattr(runner, "_sdk_runner", fake_sdk)
+    monkeypatch.setattr(runner, "_try_host_publish", fake_host_publish)
+    monkeypatch.setattr(runner, "_official_release", fake_official_release)
+    monkeypatch.setattr(runner, "_release_guardrail_meta", lambda *_args, **_kwargs: ("passed", None))
+    monkeypatch.setattr(runner, "priority_counts", lambda _blob: {"P0": 0, "P1": 0, "P2": 0, "P3": 0})
+
+    result = runner.run_semi_finished(ctx, {})
+    summary = result["semi_finished_summary"]
+    assert summary["published_via"] == "strict"
+    assert summary["provider_calls"] == 2 and summary["estimated_cost_usd"] == 0.02
+    assert len(host_calls) == 1
+    assert host_calls[0]["args"][2] == str(manifest_file)
+    assert host_calls[0]["kwargs"]["allow_degraded"] is False
+    assert host_calls[0]["kwargs"]["write_scope"] == "business_only"
+    assert release_calls == [{
+        "backend": "deepseek", "host_published_version": "c" * 64,
+        "allow_degraded": False, "wps_available": True, "wps_degraded_reason": None,
+        "allow_wps_degraded": False,
+    }]
+
+
+def _chapters_db(output, *, include_issues):
+    import sqlite3
+
+    output.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(str(output / "draft.sqlite"))
+    con.execute("CREATE TABLE chapters(role TEXT,key TEXT,position INTEGER,body TEXT,rev INTEGER,"
+                "PRIMARY KEY(role,key))")
+    con.execute("INSERT INTO chapters VALUES ('bid','cover',1,'{}',1)")
+    if include_issues:
+        con.execute("INSERT INTO chapters VALUES ('issues','intro',1,'{}',1)")
+    con.commit()
+    con.close()
+
+
+@pytest.mark.parametrize(("include_issues", "wps_available"), [(False, True), (True, False)])
+def test_timeout_strict_publish_requires_saved_main_and_checklist_with_wps(
+    tmp_path, monkeypatch, include_issues, wps_available,
+):
+    output = tmp_path / "draft"
+    _chapters_db(output, include_issues=include_issues)
+    calls = []
+    monkeypatch.setattr(runner, "_try_host_publish", lambda *args, **kwargs: calls.append(kwargs) or {
+        "version": "c" * 64, "guardrail_mode": "strict"})
+    assert runner._try_strict_timeout_publish(
+        None, tmp_path, str(tmp_path / "manifest.json"), output, "项目", {}, tmp_path,
+        lambda: None, time.monotonic() + 30, wps_available=wps_available, write_scope="business_only",
+    ) is None
+    assert calls == []
+
+
+def test_timeout_strict_publish_rejects_degraded_host_result_after_one_attempt(tmp_path, monkeypatch):
+    output = tmp_path / "draft"
+    _chapters_db(output, include_issues=True)
+    calls = []
+
+    def host_publish(*_args, **kwargs):
+        calls.append(kwargs)
+        return {"version": "c" * 64, "guardrail_mode": "degraded_with_warnings"}
+
+    monkeypatch.setattr(runner, "_try_host_publish", host_publish)
+    assert runner._try_strict_timeout_publish(
+        None, tmp_path, str(tmp_path / "manifest.json"), output, "项目", {}, tmp_path,
+        lambda: None, time.monotonic() + 30, wps_available=True, write_scope="business_only",
+    ) is None
+    assert len(calls) == 1 and calls[0]["allow_degraded"] is False
+
+
+def test_sdk_hard_timeout_keeps_failure_reservation_and_skips_timeout_publish(tmp_path, monkeypatch):
+    sdk = {"node": str(tmp_path / "node.exe"), "cli": str(tmp_path / "bin.js")}
+    _store, ctx, budget_events = _sdk_budget_context(tmp_path, sdk)
+    work = tmp_path / "hard-timeout"
+    work.mkdir()
+
+    def child(_command, **options):
+        if options.get("gated"):
+            raise ProviderFailure("SEMI_FINISHED_TIME_LIMIT")
+        pytest.fail("settlement must not run after a hard timeout")
+
+    monkeypatch.setattr(runner, "sdk_configuration", lambda: sdk)
+    monkeypatch.setattr(runner, "run_process", child)
+    monkeypatch.setattr(runner, "work_slot", lambda *_args, **_kwargs: nullcontext())
+    budget = RunBudget.from_dict({"max_model_calls": 3, "max_estimated_usd": "2.00",
+                                  "max_execution_seconds": 60})
+    with pytest.raises(ProviderFailure, match="SEMI_FINISHED_TIME_LIMIT"):
+        runner._sdk_runner(ctx, work, {"path": "manifest.json"}, work / "draft", runner.harness_dir(),
+                           {}, budget, lambda: None, time.monotonic() + 60, credential="synthetic-only")
+    assert budget_events == [("reserved", ctx.executor.store.claim, Decimal("1.00"))]
+    conservative = work / "settlement-conservative.private.json"
+    assert json.loads(conservative.read_bytes())["status"] == "run_ceiling_retained"
+    assert not (work / "settlement.private.json").exists()
+
+
+def test_run_detail_prioritizes_zero_cost_republish_for_timeout_failure():
+    view = (Path(__file__).resolve().parents[1] / "frontend/src/views/RunDetailView.vue").read_text(encoding="utf-8")
+    assert "isTimeoutDraftRecovery" in view
+    assert view.count("先零费用重发草稿（不重跑模型）") >= 3
+    assert view.count("失败可续写") >= 2

@@ -33,6 +33,19 @@ from test_m3_platform import _upload
 from test_semi_finished_runner import _manifest, _source
 
 
+@pytest.fixture(autouse=True)
+def _offline_tender_role_classification(monkeypatch):
+    from company_bid.platform import tender_file_roles
+
+    original = tender_file_roles.classify_tender_bundle_roles
+
+    def offline(files, **kwargs):
+        kwargs["backend"] = "offline"
+        return original(files, **kwargs)
+
+    monkeypatch.setattr(tender_file_roles, "classify_tender_bundle_roles", offline)
+
+
 def _scan_pdf(path, *, native=True, scans=2):
     canvas = Canvas(str(path))
     if native:
@@ -587,7 +600,9 @@ def test_platform_live_path_reserves_ocr_before_sdk_and_reuses_in_a_second_run(w
     calls, freezes = [], []
     monkeypatch.setenv("COMPANY_BID_DEEPSEEK_API_KEY", "host-fixture-secret-no-network")
     monkeypatch.delenv("COMPANY_BID_M3_MAX_EXECUTION_SECONDS", raising=False)
+    monkeypatch.delenv("COMPANY_BID_M3_MAX_ESTIMATED_USD", raising=False)
     monkeypatch.setattr(runner, "sdk_configuration", lambda: {"version": "instrumented-fixture"})
+    monkeypatch.setattr(runner._harness_module("preview"), "preflight_wps", lambda: None)
 
     def wire(body, media, secret, timeout, *, guard):
         guard()
@@ -600,9 +615,11 @@ def test_platform_live_path_reserves_ocr_before_sdk_and_reuses_in_a_second_run(w
         calls.append(1)
         return _reply("扫描件明确要求提供营业执照")
 
-    def freeze_boundary(ctx, work, binding, *args, ocr_reserved, credential):
+    def freeze_boundary(ctx, work, binding, *args, ocr_reserved, credential,
+                        wps_available=True, wps_degraded_reason=None):
         assert credential == "host-fixture-secret-no-network"
-        assert ctx.execution_config["platform_budget"]["max_estimated_usd"] == "1.10"
+        assert wps_available is True and wps_degraded_reason is None
+        assert ctx.execution_config["platform_budget"]["max_estimated_usd"] == "1.75"
         assert ctx.execution_config["platform_budget"]["max_execution_seconds"] == 3600
         assert ocr_reserved == (Decimal(0) if freezes else Decimal("0.0015"))
         freezes.append(json.loads(Path(binding["path"]).read_bytes()))
@@ -642,6 +659,7 @@ def test_platform_zero_page_budget_blocks_uncached_scan_before_dispatch(web, mon
     monkeypatch.setenv("COMPANY_BID_DEEPSEEK_API_KEY", "host-fixture-secret-no-network")
     monkeypatch.setenv("COMPANY_BID_M3_MAX_OCR_PAGES", "0")
     monkeypatch.setattr(runner, "sdk_configuration", lambda: {"version": "instrumented-fixture"})
+    monkeypatch.setattr(runner._harness_module("preview"), "preflight_wps", lambda: None)
     monkeypatch.setattr(official, "_transport", _forbid_network)
     monkeypatch.setattr(runner, "_sdk_runner", _forbid_network)
     _, owner = _login(app, db)

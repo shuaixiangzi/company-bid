@@ -302,6 +302,405 @@ def _parse_json_object(raw_content: str) -> dict[str, Any]:
     return json.loads(text)
 
 
+_CLASSIFIER_CHAT_CONFIG = provider.ChatConfig(
+    endpoint=provider.DEEPSEEK_DIRECT_ENDPOINT,
+    model=provider.DEEPSEEK_DIRECT_MODEL,
+)
+_CLASSIFIER_TIMEOUT_SECONDS = 30
+_CLASSIFIER_MAX_OUTPUT_TOKENS = 1500
+_CLASSIFIER_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+
+
+def _zero_usage() -> dict[str, Any]:
+    return {
+        "provider_calls": 0,
+        "known_usage_calls": 0,
+        "unknown_usage_calls": 0,
+        "estimated_cost_usd": "0",
+        "known_usage_cost_estimate_usd": "0",
+        "unknown_reserved_usd": "0",
+        "reserved_upper_usd": "0",
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "total_tokens": 0,
+    }
+
+
+def _reserved_usage(upper_usd, *, known_cost=None, input_tokens=0, output_tokens=0, total_tokens=0, cny=None) -> dict[str, Any]:
+    from ..deepseek_pricing import DEEPSEEK_PRICING_SOURCE, legacy_usd_to_peak_cny
+
+    upper_cny = legacy_usd_to_peak_cny(upper_usd)
+    if upper_cny is None:
+        raise provider.ProviderFailure("SEMI_FINISHED_TENDER_FILE_ROLES_BILLING_REQUIRED")
+    if known_cost is None:
+        return {
+            "provider_calls": 1,
+            "known_usage_calls": 0,
+            "unknown_usage_calls": 1,
+            "estimated_cost_usd": str(upper_usd),
+            "known_usage_cost_estimate_usd": "0",
+            "unknown_reserved_usd": str(upper_usd),
+            "reserved_upper_usd": str(upper_usd),
+            "input_tokens": int(input_tokens or 0),
+            "output_tokens": int(output_tokens or 0),
+            "total_tokens": int(total_tokens or 0),
+            "estimated_cost_cny": str(upper_cny),
+            "known_usage_cost_cny": "0",
+            "peak_list_cost_cny": str(upper_cny),
+            "off_peak_saved_cny": "0",
+            "cache_saved_cny": "0",
+            "peak_calls": 0,
+            "off_peak_calls": 0,
+            "cache_hit_tokens": 0,
+            "cache_miss_tokens": 0,
+            "pricing_basis": "legacy_peak_conversion",
+            "pricing_source": DEEPSEEK_PRICING_SOURCE,
+            "currency": "CNY",
+        }
+    if cny is None:
+        converted = legacy_usd_to_peak_cny(known_cost)
+        if converted is None:
+            raise provider.ProviderFailure("SEMI_FINISHED_TENDER_FILE_ROLES_BILLING_REQUIRED")
+        cny = {
+            "actual_cost_cny": converted,
+            "peak_cost_cny": converted,
+            "off_peak_saved_cny": 0,
+            "cache_saved_cny": 0,
+            "pricing_tier": "peak",
+            "cache_hit_tokens": 0,
+            "cache_miss_tokens": 0,
+            "output_tokens": int(output_tokens),
+        }
+        basis = "legacy_peak_conversion"
+    else:
+        basis = "deepseek_official_cny_with_discounts"
+    return {
+        "provider_calls": 1,
+        "known_usage_calls": 1,
+        "unknown_usage_calls": 0,
+        "estimated_cost_usd": str(known_cost),
+        "known_usage_cost_estimate_usd": str(known_cost),
+        "unknown_reserved_usd": "0",
+        "reserved_upper_usd": str(upper_usd),
+        "input_tokens": int(input_tokens),
+        "output_tokens": int(cny["output_tokens"]),
+        "total_tokens": int(total_tokens),
+        "estimated_cost_cny": str(cny["actual_cost_cny"]),
+        "known_usage_cost_cny": str(cny["actual_cost_cny"]),
+        "peak_list_cost_cny": str(cny["peak_cost_cny"]),
+        "off_peak_saved_cny": str(cny["off_peak_saved_cny"]),
+        "cache_saved_cny": str(cny["cache_saved_cny"]),
+        "peak_calls": 1 if cny["pricing_tier"] == "peak" else 0,
+        "off_peak_calls": 1 if cny["pricing_tier"] == "off_peak" else 0,
+        "cache_hit_tokens": int(cny["cache_hit_tokens"]),
+        "cache_miss_tokens": int(cny["cache_miss_tokens"]),
+        "pricing_basis": basis,
+        "pricing_source": DEEPSEEK_PRICING_SOURCE,
+        "currency": "CNY",
+    }
+
+
+def _write_usage(usage_out: dict[str, Any] | None, usage: dict[str, Any]) -> None:
+    if usage_out is not None:
+        usage_out.clear()
+        usage_out.update(usage)
+
+
+def _classifier_call_limits(ctx) -> tuple[int, str]:
+    config = getattr(ctx, "execution_config", None)
+    platform_budget = config.get("platform_budget") if isinstance(config, dict) else None
+    if isinstance(platform_budget, dict) and "max_model_calls" in platform_budget and "max_estimated_usd" in platform_budget:
+        return platform_budget["max_model_calls"], str(platform_budget["max_estimated_usd"])
+    from .quotas import RunBudget
+
+    defaults = RunBudget()
+    return defaults.max_model_calls, str(defaults.max_estimated_usd)
+
+
+def _capture_classifier_failure(ctx, call_id: str, attempt: int, secret: str, payload: dict[str, Any]) -> None:
+    captured = ctx.capture(
+        f"failure-{call_id}-{attempt}",
+        provider.redact_secret({
+            "status": "failed",
+            "call_id": call_id,
+            "call_attempt": attempt,
+            **payload,
+        }, secret),
+    )
+    if isinstance(captured, dict) and captured.get("status") == "write_failed":
+        raise provider.ProviderFailure("DIAGNOSTICS_CAPTURE_FAILED")
+
+
+def _span_attributes(span, metadata: dict[str, Any]) -> None:
+    try:
+        from ..observability import safe_metadata
+
+        span.set_attributes(safe_metadata(metadata))
+    except Exception:
+        pass
+
+
+def _span_error(span, code: str) -> None:
+    try:
+        from opentelemetry.trace import Status, StatusCode
+
+        span.set_status(Status(StatusCode.ERROR, code))
+    except Exception:
+        pass
+
+
+def _billed_classifier_call(ctx, guard, request_body: dict[str, Any], secret: str):
+    """Run the single classifier request through platform budget/transport controls.
+
+    Returns ``(parsed_output | None, usage_summary, fallback_code | None)``.
+    Platform budget, ledger, diagnostics, integrity and lease failures are raised.
+    """
+    from decimal import Decimal
+    import time
+    from uuid import uuid4
+
+    from ..runtime import _valid_usage, usage_cost_estimate
+    from .quotas import work_slot
+
+    endpoint = provider.DEEPSEEK_DIRECT_ENDPOINT
+    input_rate = _CLASSIFIER_CHAT_CONFIG.input_usd_per_million
+    output_rate = _CLASSIFIER_CHAT_CONFIG.output_usd_per_million
+    max_output_tokens = int(request_body.get("max_tokens") or _CLASSIFIER_MAX_OUTPUT_TOKENS)
+    max_input_tokens = len(json.dumps(request_body, ensure_ascii=False).encode("utf-8")) + 2048
+    upper_usd = usage_cost_estimate(max_input_tokens, max_output_tokens, input_rate, output_rate)
+    call_id = uuid4().hex
+    attempt = 1
+    input_hash = provider.digest(request_body)
+    max_calls, max_usd = _classifier_call_limits(ctx)
+    call_guard = guard or (lambda: None)
+    metadata: dict[str, Any] = {
+        "call_id": call_id,
+        "call_attempt": attempt,
+        "provider": "chat_completions",
+        "operation": "tender_file_roles",
+        "model": provider.DEEPSEEK_DIRECT_MODEL,
+        "prompt_version": CLASSIFIER_PROMPT_VERSION,
+        "input_hash": input_hash,
+        "usage_status": "unknown",
+    }
+    usage = _reserved_usage(upper_usd)
+
+    with work_slot("model", ctx=ctx, check=call_guard) as slot:
+        call_guard()
+        captured = ctx.capture(f"request-{call_id}-{attempt}", provider.redact_secret(request_body, secret))
+        if isinstance(captured, dict) and captured.get("status") == "write_failed":
+            raise provider.ProviderFailure("DIAGNOSTICS_CAPTURE_FAILED")
+        ctx.reserve_call(
+            call_id,
+            attempt,
+            upper_usd,
+            max_usd,
+            max_calls,
+            input_usd_per_million=input_rate,
+            output_usd_per_million=output_rate,
+            input_hash=input_hash,
+            call_kind="model",
+        )
+        started = time.monotonic()
+        request_time = time.time()
+        with ctx.call_span(metadata) as span:
+            metadata.update(
+                trace_id=format(span.get_span_context().trace_id, "032x"),
+                span_id=format(span.get_span_context().span_id, "016x"),
+            )
+            ctx.call_event("call.started", metadata)
+            call_guard()
+            try:
+                raw_bytes = slot.transport(
+                    call_id,
+                    attempt,
+                    provider.http_request,
+                    endpoint,
+                    request_body,
+                    secret,
+                    slot.timeout(_CLASSIFIER_TIMEOUT_SECONDS),
+                )
+            except (HTTPError, URLError, TimeoutError, OSError) as error:
+                if isinstance(error, HTTPError):
+                    code = "PROVIDER_AUTH_FAILED" if error.code in (401, 403) else "PROVIDER_HTTP_ERROR"
+                    metadata["http_status"] = error.code
+                    try:
+                        raw_error = error.read(65537)
+                        error_capture = {
+                            "http_status": error.code,
+                            "body_status": "truncated" if len(raw_error) > 65536 else "captured",
+                            "body": raw_error[:65536].decode("utf-8", errors="replace"),
+                        }
+                    except Exception:
+                        error_capture = {"http_status": error.code, "body_status": "unavailable"}
+                    captured = ctx.capture(
+                        f"response-error-{call_id}-{attempt}",
+                        provider.redact_secret(error_capture, secret),
+                        partial=error_capture["body_status"] != "captured",
+                    )
+                    if isinstance(captured, dict) and captured.get("status") == "write_failed":
+                        raise provider.ProviderFailure("DIAGNOSTICS_CAPTURE_FAILED") from None
+                else:
+                    code = "PROVIDER_NETWORK_ERROR"
+                    captured = ctx.capture(
+                        f"response-error-{call_id}-{attempt}",
+                        {
+                            "error_code": code,
+                            "response_status": "unavailable",
+                            "billing_status": "unknown_may_be_charged",
+                        },
+                        partial=True,
+                    )
+                    if isinstance(captured, dict) and captured.get("status") == "write_failed":
+                        raise provider.ProviderFailure("DIAGNOSTICS_CAPTURE_FAILED") from None
+                _capture_classifier_failure(ctx, call_id, attempt, secret, {"error_code": code})
+                metadata.update(error_code=code, validation_status="failed",
+                                elapsed_ms=round((time.monotonic() - started) * 1000))
+                _span_attributes(span, metadata)
+                _span_error(span, code)
+                ctx.call_event("call.failed", metadata)
+                return None, usage, code
+            finally:
+                slot.release()
+
+            if not isinstance(raw_bytes, bytes):
+                _capture_classifier_failure(ctx, call_id, attempt, secret, {"error_code": "PROVIDER_SCHEMA_INVALID"})
+                metadata.update(error_code="PROVIDER_SCHEMA_INVALID", validation_status="failed",
+                                elapsed_ms=round((time.monotonic() - started) * 1000))
+                _span_attributes(span, metadata)
+                _span_error(span, "PROVIDER_SCHEMA_INVALID")
+                ctx.call_event("call.failed", metadata)
+                return None, usage, "PROVIDER_SCHEMA_INVALID"
+            if len(raw_bytes) > _CLASSIFIER_MAX_RESPONSE_BYTES:
+                _capture_classifier_failure(
+                    ctx,
+                    call_id,
+                    attempt,
+                    secret,
+                    {
+                        "error_code": "PROVIDER_RESPONSE_TOO_LARGE",
+                        "body_status": "truncated",
+                        "body": raw_bytes[:65536].decode("utf-8", errors="replace"),
+                    },
+                )
+                metadata.update(error_code="PROVIDER_RESPONSE_TOO_LARGE", validation_status="failed",
+                                elapsed_ms=round((time.monotonic() - started) * 1000))
+                _span_attributes(span, metadata)
+                _span_error(span, "PROVIDER_RESPONSE_TOO_LARGE")
+                ctx.call_event("call.failed", metadata)
+                return None, usage, "PROVIDER_RESPONSE_TOO_LARGE"
+            try:
+                response = json.loads(raw_bytes)
+            except (ValueError, UnicodeError):
+                invalid = {
+                    "body_status": "invalid_json",
+                    "body": raw_bytes[:65536].decode("utf-8", errors="replace"),
+                }
+                captured = ctx.capture(
+                    f"response-error-{call_id}-{attempt}",
+                    provider.redact_secret(invalid, secret),
+                    partial=len(raw_bytes) > 65536,
+                )
+                if isinstance(captured, dict) and captured.get("status") == "write_failed":
+                    raise provider.ProviderFailure("DIAGNOSTICS_CAPTURE_FAILED") from None
+                _capture_classifier_failure(ctx, call_id, attempt, secret, {"error_code": "PROVIDER_SCHEMA_INVALID"})
+                metadata.update(error_code="PROVIDER_SCHEMA_INVALID", validation_status="failed",
+                                elapsed_ms=round((time.monotonic() - started) * 1000))
+                _span_attributes(span, metadata)
+                _span_error(span, "PROVIDER_SCHEMA_INVALID")
+                ctx.call_event("call.failed", metadata)
+                return None, usage, "PROVIDER_SCHEMA_INVALID"
+            if not isinstance(response, dict):
+                _capture_classifier_failure(ctx, call_id, attempt, secret, {"error_code": "PROVIDER_SCHEMA_INVALID"})
+                metadata.update(error_code="PROVIDER_SCHEMA_INVALID", validation_status="failed",
+                                elapsed_ms=round((time.monotonic() - started) * 1000))
+                _span_attributes(span, metadata)
+                _span_error(span, "PROVIDER_SCHEMA_INVALID")
+                ctx.call_event("call.failed", metadata)
+                return None, usage, "PROVIDER_SCHEMA_INVALID"
+
+            clean = provider.redact_secret(response, secret)
+            captured = ctx.capture(f"response-{call_id}-{attempt}", clean)
+            if isinstance(captured, dict) and captured.get("status") == "write_failed":
+                raise provider.ProviderFailure("DIAGNOSTICS_CAPTURE_FAILED")
+
+            raw_usage = response.get("usage")
+            if not isinstance(raw_usage, dict):
+                raw_usage = {}
+
+            def _int_value(key: str):
+                value = raw_usage.get(key)
+                return value if type(value) is int and value >= 0 else None
+
+            input_tokens = _int_value("prompt_tokens")
+            output_tokens = _int_value("completion_tokens")
+            total_tokens = _int_value("total_tokens")
+            metadata["input_tokens"] = input_tokens
+            metadata["output_tokens"] = output_tokens
+            metadata["total_tokens"] = total_tokens
+            usage_known = _valid_usage(input_tokens, output_tokens, total_tokens)
+            cny_usage = None
+            if usage_known:
+                from ..deepseek_pricing import deepseek_cost_cny
+
+                cny_usage = deepseek_cost_cny(
+                    raw_usage,
+                    model=provider.DEEPSEEK_DIRECT_MODEL,
+                    at=request_time,
+                )
+                usage_known = cny_usage is not None
+            metadata["usage_status"] = "known" if usage_known else "unknown"
+            response_sha256 = provider.digest(clean)
+            metadata["output_hash"] = response_sha256
+            if isinstance(clean, dict) and isinstance(clean.get("id"), str):
+                metadata["provider_request_id"] = clean["id"]
+            if usage_known:
+                cost = usage_cost_estimate(input_tokens, output_tokens, input_rate, output_rate)
+                if cost <= Decimal("1e308"):
+                    metadata["cost"] = float(cost)
+                settlement = ctx.settle_call_usage(
+                    call_id,
+                    attempt,
+                    input_tokens,
+                    output_tokens,
+                    total_tokens,
+                    response_sha256=response_sha256,
+                )
+                if isinstance(settlement, dict) and settlement.get("exceeds_reserved_upper"):
+                    raise provider.ProviderFailure("PROVIDER_USAGE_EXCEEDS_RESERVATION")
+                settled_cost = cost
+                if isinstance(settlement, dict) and settlement.get("known_usage_cost_estimate_usd") is not None:
+                    settled_cost = Decimal(str(settlement["known_usage_cost_estimate_usd"]))
+                usage = _reserved_usage(
+                    upper_usd,
+                    known_cost=settled_cost,
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                    total_tokens=total_tokens,
+                    cny=cny_usage,
+                )
+            else:
+                usage = _reserved_usage(upper_usd)
+
+            try:
+                choices = clean.get("choices") or []
+                content = (((choices or [{}])[0]).get("message") or {}).get("content") or ""
+                parsed = TenderBundleFileRolesOutput.model_validate(_parse_json_object(content))
+            except (ValueError, TypeError, KeyError, AttributeError, IndexError, ValidationError):
+                _capture_classifier_failure(ctx, call_id, attempt, secret, {"error_code": "PROVIDER_SCHEMA_INVALID"})
+                metadata.update(error_code="PROVIDER_SCHEMA_INVALID", validation_status="failed",
+                                elapsed_ms=round((time.monotonic() - started) * 1000))
+                _span_attributes(span, metadata)
+                _span_error(span, "PROVIDER_SCHEMA_INVALID")
+                ctx.call_event("call.failed", metadata)
+                return None, usage, "PROVIDER_SCHEMA_INVALID"
+
+            metadata.update(elapsed_ms=round((time.monotonic() - started) * 1000), validation_status="passed")
+            _span_attributes(span, metadata)
+            ctx.call_event("call.completed", metadata)
+            return parsed, usage, None
+
+
 def classify_tender_bundle_roles(
     files: list[dict[str, Any]],
     *,
@@ -309,8 +708,13 @@ def classify_tender_bundle_roles(
     credential: Callable[[], str] | None = None,
     cache_dir: Path | None = None,
     http_caller: Callable[[str, dict, str, int], bytes] | None = None,
+    billing_ctx: Any | None = None,
+    ctx: Any | None = None,
+    guard: Callable[[], None] | None = None,
+    usage_out: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Classify a frozen tender file bundle semantically using a single cached LLM call."""
+    _write_usage(usage_out, _zero_usage())
     if not files:
         return _structural_fallback(files, source_label="empty")
     if len(files) == 1:
@@ -357,9 +761,21 @@ def classify_tender_bundle_roles(
         except (OSError, ValueError, TypeError, ValidationError, KeyError):
             pass
 
+    active_ctx = billing_ctx if billing_ctx is not None else ctx
+    if http_caller is None:
+        if active_ctx is None:
+            return _structural_fallback(files, source_label="fallback_no_billing")
+        required = ("reserve_call", "settle_call_usage", "capture", "call_span", "call_event")
+        if any(not callable(getattr(active_ctx, name, None)) for name in required):
+            raise provider.ProviderFailure("SEMI_FINISHED_TENDER_FILE_ROLES_BILLING_REQUIRED")
+        if guard is not None and not callable(guard):
+            raise provider.ProviderFailure("SEMI_FINISHED_TENDER_FILE_ROLES_BILLING_REQUIRED")
+
     try:
         secret = "test-mock-secret" if http_caller is not None else credential()
     except Exception:
+        return _structural_fallback(files, source_label="fallback_no_credential")
+    if not isinstance(secret, str) or not secret:
         return _structural_fallback(files, source_label="fallback_no_credential")
 
     payload_files = [
@@ -374,7 +790,7 @@ def classify_tender_bundle_roles(
         for f in files
     ]
     user_payload = json.dumps({"files": payload_files}, ensure_ascii=False)
-    if secret and secret in user_payload:
+    if secret in user_payload:
         return _structural_fallback(files, source_label="fallback_secret_guard")
 
     request_body: dict[str, Any] = {
@@ -384,19 +800,26 @@ def classify_tender_bundle_roles(
             {"role": "user", "content": user_payload},
         ],
         "temperature": 0.0,
-        "max_tokens": 1500,
+        "max_tokens": _CLASSIFIER_MAX_OUTPUT_TOKENS,
         "response_format": {"type": "json_object"},
         "thinking": {"type": "disabled"},
     }
-    caller = http_caller or provider.http_request
-    try:
-        raw_bytes = caller(provider.DEEPSEEK_DIRECT_ENDPOINT, request_body, secret, 30)
-        envelope = json.loads(raw_bytes.decode("utf-8"))
-        content = (((envelope.get("choices") or [{}])[0]).get("message") or {}).get("content") or ""
-        parsed = TenderBundleFileRolesOutput.model_validate(_parse_json_object(content))
-    except (HTTPError, URLError, TimeoutError, OSError, ValueError, TypeError, ValidationError, KeyError) as exc:
-        _LOGGER.warning("Tender bundle file_roles classification fell back (%s).", type(exc).__name__)
-        return _structural_fallback(files, source_label="fallback_after_error")
+    if http_caller is not None:
+        try:
+            raw_bytes = http_caller(provider.DEEPSEEK_DIRECT_ENDPOINT, request_body, secret, _CLASSIFIER_TIMEOUT_SECONDS)
+            envelope = json.loads(raw_bytes.decode("utf-8"))
+            content = (((envelope.get("choices") or [{}])[0]).get("message") or {}).get("content") or ""
+            parsed = TenderBundleFileRolesOutput.model_validate(_parse_json_object(content))
+        except (HTTPError, URLError, TimeoutError, OSError, ValueError, TypeError, ValidationError,
+                KeyError, AttributeError, IndexError) as exc:
+            _LOGGER.warning("Tender bundle file_roles classification fell back (%s).", type(exc).__name__)
+            return _structural_fallback(files, source_label="fallback_after_error")
+    else:
+        parsed, usage, fallback_code = _billed_classifier_call(active_ctx, guard, request_body, secret)
+        _write_usage(usage_out, usage)
+        if fallback_code is not None:
+            _LOGGER.warning("Tender bundle file_roles classification fell back (%s).", fallback_code)
+            return _structural_fallback(files, source_label="fallback_after_error")
 
     result = _reconcile_roles(files, parsed.file_roles, source_label="llm")
     if cache_path is not None:

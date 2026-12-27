@@ -28,6 +28,19 @@ from test_semi_finished_ocr_page_overrides import (
 from test_semi_finished_tender_ocr import _reply, _scan_pdf
 
 
+@pytest.fixture(autouse=True)
+def _offline_tender_role_classification(monkeypatch):
+    from company_bid.platform import tender_file_roles
+
+    original = tender_file_roles.classify_tender_bundle_roles
+
+    def offline(files, **kwargs):
+        kwargs["backend"] = "offline"
+        return original(files, **kwargs)
+
+    monkeypatch.setattr(tender_file_roles, "classify_tender_bundle_roles", offline)
+
+
 def test_fenced_recovery_certifies_old_success_and_failure_before_first_unread_dispatch(web, monkeypatch, tmp_path):
     db, engine, _, _, app = web
     engine.backend = "deepseek"

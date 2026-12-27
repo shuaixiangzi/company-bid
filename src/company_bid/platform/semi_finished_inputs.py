@@ -20,7 +20,13 @@ from ..provider import ProviderFailure
 from ..storage import _sync_directory, json_bytes
 from .pdf_embedded import embedded_files
 from .tender_embedded_intake import ORIGINS_KEY, TenderEmbeddedOrigin, child_source_id
-from .tender_ocr import ocr_source_title, pdf_pages, read_tender_pdf
+from .tender_ocr import (
+    TEXT_UNREADABLE,
+    is_plain_scan_placeholder,
+    ocr_source_title,
+    pdf_pages,
+    read_tender_pdf,
+)
 from .tender_ocr_overrides import certify_overrides
 from .uploads import CHUNK_BYTES, FILE_TYPES
 
@@ -253,6 +259,14 @@ def _native_pdf_check(row, guard):
             "image_only_pages": [page.number for page in pages if page.image_only]}
 
 
+def _capture_main_ocr_error(ctx, row, page, error_code, read_scan_pages):
+    ctx.capture("semi-finished-tender-ocr-error", {
+        "source_id": row["source_id"], "source_sha256": row["sha256"],
+        "source_title": ocr_source_title(row), "page": page,
+        "error_code": error_code, "read_scan_pages": read_scan_pages,
+    }, partial=True)
+
+
 def freeze_inputs(ctx, data, work, guard, *, backend=None, credential=None, on_progress=None):
     from .tender_ocr_recovery import certify_recoveries
 
@@ -419,11 +433,15 @@ def freeze_inputs(ctx, data, work, guard, *, backend=None, credential=None, on_p
             "readable_units": units,
             "head_excerpt": excerpt,
         })
+    role_usage: dict = {}
     role_classification = classify_tender_bundle_roles(
         bundle_entries,
         backend=backend,
         credential=credential,
         cache_dir=root / "tender-file-roles-cache",
+        billing_ctx=ctx,
+        guard=guard,
+        usage_out=role_usage,
     )
     excluded_tender_files: list[dict] = []
     if role_classification.get("classification_source") in {"llm", "llm_cached"}:
@@ -462,6 +480,49 @@ def freeze_inputs(ctx, data, work, guard, *, backend=None, credential=None, on_p
     elif role_classification.get("file_roles"):
         # In offline/fallback mode, keep caller's explicit main_tender for deterministic test contracts.
         role_classification["main_source_id"] = main["source_id"]
+
+    # The finally selected main tender must carry its own readable content after
+    # role classification; attachments never lend readability to the main file.
+    if main_format == "docx":
+        body = Document(main["path"]).element.body
+        if not "".join(body.itertext()).strip():
+            raise ProviderFailure("SEMI_FINISHED_TENDER_NATIVE_TEXT_REQUIRED")
+    elif main_format == "pdf":
+        reading_by_source = {reading["source_id"]: reading for reading in readings}
+        main_reading = reading_by_source.get(main["source_id"])
+        if main_reading is None:
+            raise ProviderFailure("SEMI_FINISHED_TENDER_NATIVE_TEXT_REQUIRED")
+        main_read_scans = sum(1 for row in scans if row["source_id"] == main["source_id"])
+        main_readable = main_reading["native_text_pages"] + main_reading["ocr_read_pages"]
+        main_unread = sorted(
+            (item for item in unread_ocr_pages if item["source_id"] == main["source_id"]),
+            key=lambda item: item["page"],
+        )
+        if main_readable == 0:
+            if main_unread:
+                _capture_main_ocr_error(ctx, main, main_unread[0]["page"], TEXT_UNREADABLE, main_read_scans)
+                raise ProviderFailure("SEMI_FINISHED_TENDER_OCR_FAILED")
+            _capture_main_ocr_error(ctx, main, main_reading.get("total_pages") or None,
+                                    "SEMI_FINISHED_TENDER_NATIVE_TEXT_REQUIRED", main_read_scans)
+            raise ProviderFailure("SEMI_FINISHED_TENDER_NATIVE_TEXT_REQUIRED")
+        for item in main_unread:
+            if is_plain_scan_placeholder(Path(main["path"]), item["page"], guard=guard):
+                continue
+            _capture_main_ocr_error(ctx, main, item["page"], TEXT_UNREADABLE, main_read_scans)
+            raise ProviderFailure("SEMI_FINISHED_TENDER_OCR_FAILED")
+        if main_reading.get("unread_native_pages", 0) > 0:
+            with pdf_pages(Path(main["path"]), guard, render=False) as (_, main_pages):
+                painted_unread = [page.number for page in main_pages
+                                  if not page.has_native_text and not page.image_only and not page.blank]
+            for page in painted_unread:
+                if is_plain_scan_placeholder(Path(main["path"]), page, guard=guard):
+                    continue
+                _capture_main_ocr_error(ctx, main, page, TEXT_UNREADABLE, main_read_scans)
+                raise ProviderFailure("SEMI_FINISHED_TENDER_OCR_FAILED")
+            if not painted_unread:
+                _capture_main_ocr_error(ctx, main, main_reading.get("total_pages") or None,
+                                        TEXT_UNREADABLE, main_read_scans)
+                raise ProviderFailure("SEMI_FINISHED_TENDER_OCR_FAILED")
 
     attachments = list(intake["attachments"])
     selections = [item for item in intake["evidence_selections"]
@@ -522,8 +583,14 @@ def freeze_inputs(ctx, data, work, guard, *, backend=None, credential=None, on_p
         row for row in (data.get("platform_archive_pdf_ocr") or [])
         if isinstance(row, dict) and row.get("source_sha256") and row.get("text")
     ]
+    from .tender_ocr import PDF_READING_POLICY_CURRENT
+
+    def frozen_pdf(row):
+        return {**row, "pdf_reading_policy": PDF_READING_POLICY_CURRENT}
+
     manifest = {"schema_version": 1, "main_tender": {"format": main_format, "source_id": main["source_id"]},
-                "pdf": main if main_format == "pdf" else None, "pdfs": [row for row in tender if row is not main],
+                "pdf": frozen_pdf(main) if main_format == "pdf" else None,
+                "pdfs": [frozen_pdf(row) for row in tender if row is not main],
                 "docx": docx, "xlsx": xlsx, "groups": group_rows, "evidence": image_rows,
                 "unread_supplements": unread_supplements,
                 "run_id": getattr(ctx, "run_id", ""),
@@ -582,6 +649,7 @@ def freeze_inputs(ctx, data, work, guard, *, backend=None, credential=None, on_p
                        xlsx_default_source_id=xlsx[0]["source_id"] if xlsx else None)
     if main_format == "docx":
         ocr_summary["tender_main_docx_blocks_total"] = main_blocks
+    ocr_summary["tender_file_roles_usage"] = role_usage
     capture = ctx.capture("semi-finished-tender-ocr-summary", {"manifest_sha256": binding["sha256"],
                           "sources": readings, **ocr_summary})
     if (scans or unread_ocr_pages) and capture["status"] != "captured":

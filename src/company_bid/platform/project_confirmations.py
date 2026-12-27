@@ -549,6 +549,7 @@ def _manifest_person_facts(manifest_obj: dict[str, Any], group_id: str, resolved
     )
     page_count = len((group_row or {}).get("evidence_ids") or evidence_rows) or int(resolved_entry.get("active_count") or 0)
     certs: list[str] = []
+    cert_nos: list[str] = []
     majors: list[str] = []
     person_name = str(resolved_entry.get("person_name") or "").strip()
     has_ss = bool(resolved_entry.get("has_social_security"))
@@ -560,6 +561,9 @@ def _manifest_person_facts(manifest_obj: dict[str, Any], group_id: str, resolved
             continue
         if not person_name and sf.get("person_name"):
             person_name = _short_person_name(str(sf["person_name"]))
+        cno = sf.get("certificate_no")
+        if isinstance(cno, str) and cno.strip() and cno.strip() not in cert_nos:
+            cert_nos.append(cno.strip())
         cn = sf.get("certificate_name")
         if isinstance(cn, str) and cn.strip():
             label = cn.strip()
@@ -585,6 +589,9 @@ def _manifest_person_facts(manifest_obj: dict[str, Any], group_id: str, resolved
         s = str(rm).strip()
         if s and s not in majors:
             majors.append(s)
+    cno = resolved_entry.get("certificate_no")
+    if isinstance(cno, str) and cno.strip() and cno.strip() not in cert_nos:
+        cert_nos.append(cno.strip())
     if not person_name:
         person_name = _short_person_name(resolved_entry.get("title") or (group_row or {}).get("title") or resolved_entry.get("group_key"))
 
@@ -598,6 +605,7 @@ def _manifest_person_facts(manifest_obj: dict[str, Any], group_id: str, resolved
         "certs": certs,
         "majors": majors,
         "cert_text": cert_text,
+        "certificate_no": cert_nos[0] if len(cert_nos) == 1 else None,
         "page_count": page_count,
         "missing_suffix": missing_suffix,
     }
@@ -756,6 +764,371 @@ def _conservative_slot_fill(blocks: list[dict[str, Any]], param_values: dict[str
     return filled
 
 
+_HISTORY_WORDS = ("历史", "业绩", "已完", "合同", "履历")
+_LIVE_CONTRACT_REF_RE = re.compile(
+    r"劳动合同|(?:缺少|缺失|未见|未提供|未签|无|缺)合同(?:提醒|证明|原件|复印件|扫描件)?"
+)
+_NONHISTORY_GUARD_WORDS = (
+    "签字", "签名", "签署", "盖章", "公章", "授权委托书", "法定代表人",
+    "项目名称", "工程名称", "项目名", "标段名称",
+)
+_CERT_NO_HEADER_WORDS = ("证书编号", "证书号", "证号", "注册号", "执业证号")
+_CERT_PHRASE_RE = re.compile(r"(证书编号|证书号|执业证号|注册号|证号)(\s*[:：]?\s*)([A-Za-z0-9][A-Za-z0-9\-_/]{2,})")
+_PENDING_PREFIX = "【待办-P1：核对"
+
+
+def _has_word(text: str, words: tuple[str, ...]) -> bool:
+    return any(w in str(text or "") for w in words)
+
+
+def _has_history_word(text: str) -> bool:
+    """History check that ignores live labor-contract proof/reminder phrases."""
+    cleaned = _LIVE_CONTRACT_REF_RE.sub("", str(text or ""))
+    return _has_word(cleaned, _HISTORY_WORDS)
+
+
+def _is_pending(value: Any) -> bool:
+    return _PENDING_PREFIX in str(value or "")
+
+
+def _pending_cert(name: str) -> str:
+    return f"{_PENDING_PREFIX}{name}证书编号】"
+
+
+def _pending_evidence(role: str, name: str) -> str:
+    who = f"{_short_role_label(role)}{name}" if role else str(name or "拟派人员")
+    return f"{_PENDING_PREFIX}拟派{who}证明原件】"
+
+
+def _role_in_text(role: str, text: str) -> bool:
+    norm = _normalize_role(text)
+    if not norm:
+        return False
+    short = _normalize_role(_short_role_label(role))
+    if short and short in norm:
+        return True
+    canon = _role_canon(role)
+    if canon:
+        for c, aliases in _ROLE_CANON_GROUPS:
+            if c == canon:
+                return any(_normalize_role(a) in norm for a in aliases)
+    return False
+
+
+def _identifier_in_text(token: str, text: str) -> bool:
+    if not token:
+        return False
+    return bool(re.search(rf"(?<![A-Za-z0-9_-]){re.escape(token)}(?![A-Za-z0-9_-])", text))
+
+
+def _group_hits(text: str, swaps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        sw for sw in swaps
+        if _identifier_in_text(str(sw.get("old_group_id") or ""), text)
+        or _identifier_in_text(str(sw.get("old_group_key") or ""), text)
+    ]
+
+
+def _simultaneous_replace(text: str, mapping: dict[str, str]) -> str:
+    keys = [k for k in mapping if k]
+    if not keys:
+        return text
+    pat = re.compile("|".join(re.escape(k) for k in sorted(keys, key=len, reverse=True)))
+    return pat.sub(lambda m: mapping[m.group(0)], text)
+
+
+def _replace_identifiers(text: str, mapping: dict[str, str]) -> str:
+    keys = [k for k in mapping if k]
+    if not keys:
+        return text
+    alt = "|".join(re.escape(k) for k in sorted(keys, key=len, reverse=True))
+    pat = re.compile(rf"(?<![A-Za-z0-9_-])(?:{alt})(?![A-Za-z0-9_-])")
+    return pat.sub(lambda m: mapping[m.group(0)], text)
+
+
+def _rewrite_text(
+    text: str, context: str, swaps: list[dict[str, Any]], allow_orphan_cert: bool = False,
+) -> tuple[str, list[str], list[dict[str, Any]]]:
+    if not isinstance(text, str) or not text.strip() or not swaps:
+        return text, [], []
+    if _has_history_word(text) or _has_word(text, _NONHISTORY_GUARD_WORDS):
+        return text, [], []
+    role_hits = [sw for sw in swaps if _role_in_text(sw["role"], text) or (context and _role_in_text(sw["role"], context))]
+    group_hits = _group_hits(text, swaps)
+    applicable: list[dict[str, Any]] = []
+    for sw in role_hits + group_hits:
+        if all(sw is not x for x in applicable):
+            applicable.append(sw)
+    reasons: list[str] = []
+    applied: list[dict[str, Any]] = []
+    if not applicable:
+        for sw in swaps:
+            if sw.get("old_name") and sw["old_name"] in text:
+                reasons.append(f"「{sw['old_name']}」未绑定明确拟派岗位或唯一旧组，已保留原文")
+        if allow_orphan_cert and _CERT_PHRASE_RE.search(text):
+            reasons.append("证号无法确定归属，未自动改写，已保留原文待核")
+        return text, reasons, []
+    names: dict[str, str] = {}
+    conflicted_names: set[str] = set()
+    ids: dict[str, str] = {}
+    conflicted_ids: set[str] = set()
+    for sw in applicable:
+        old_nm = sw.get("old_name")
+        if old_nm and old_nm not in conflicted_names:
+            new_nm = sw["new"]["person_name"]
+            if old_nm in names and names[old_nm] != new_nm:
+                names.pop(old_nm, None)
+                conflicted_names.add(old_nm)
+            else:
+                names[old_nm] = new_nm
+        for old, new in (
+            (sw.get("old_group_id"), sw["new"].get("group_id")),
+            (sw.get("old_group_key"), sw["new"].get("group_key")),
+        ):
+            if old and new and old not in conflicted_ids:
+                if old in ids and ids[old] != new:
+                    ids.pop(old, None)
+                    conflicted_ids.add(old)
+                else:
+                    ids[old] = new
+    for nm in sorted(conflicted_names):
+        if nm in text:
+            reasons.append(f"「{nm}」同名对应多个替换去向，已保留原文")
+    for old in sorted(conflicted_ids):
+        if _identifier_in_text(old, text):
+            reasons.append(f"「{old}」对应多个替换去向，已保留原文")
+    new_text = _replace_identifiers(_simultaneous_replace(text, names), ids)
+    for sw in applicable:
+        old_nm = sw.get("old_name")
+        if (old_nm and old_nm not in conflicted_names and old_nm in text) or any(
+            _identifier_in_text(str(sw.get(k) or ""), text) and str(sw.get(k) or "") not in conflicted_ids
+            for k in ("old_group_id", "old_group_key")
+        ):
+            applied.append(sw)
+    if _CERT_PHRASE_RE.search(new_text):
+        cert_swaps = role_hits or (group_hits if len(group_hits) == 1 else [])
+        if len(cert_swaps) == 1:
+            sw = cert_swaps[0]
+            cno = sw["new"].get("_facts", {}).get("certificate_no")
+            if cno:
+                new_text = _CERT_PHRASE_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{cno}", new_text)
+            else:
+                new_text = _CERT_PHRASE_RE.sub(lambda _m: _pending_cert(sw["new"]["person_name"]), new_text)
+                reasons.append(f"「{sw['new']['person_name']}」证书编号无唯一来源，已置待办")
+            if all(sw is not x for x in applied):
+                applied.append(sw)
+        else:
+            new_text = _CERT_PHRASE_RE.sub(lambda _m: f"{_PENDING_PREFIX}证书编号】", new_text)
+            reasons.append("证号存在多个可能归属，已置待办")
+    for sw in swaps:
+        if all(sw is not x for x in applicable) and sw.get("old_name") and sw["old_name"] in text:
+            reasons.append(f"「{sw['old_name']}」未绑定明确拟派岗位或唯一旧组，已保留原文")
+    if new_text != text and not applied and _is_pending(new_text):
+        applied = []
+    return new_text, reasons, applied
+
+
+def _iter_live_blocks(blocks: list[Any]):
+    heading = ""
+    history = False
+    heading_stack: list[tuple[int, bool]] = []
+    for idx, blk in enumerate(blocks):
+        if not isinstance(blk, dict):
+            continue
+        if blk.get("type") == "heading":
+            heading = str(blk.get("text") or "")
+            try:
+                level = int(blk.get("level"))
+            except (TypeError, ValueError):
+                level = 1
+            while heading_stack and heading_stack[-1][0] >= level:
+                heading_stack.pop()
+            parent_history = heading_stack[-1][1] if heading_stack else False
+            history = parent_history or _has_history_word(heading)
+            heading_stack.append((level, history))
+            continue
+        if history:
+            continue
+        if _has_history_word(f"{blk.get('text') or ''} {blk.get('caption') or ''}"):
+            continue
+        yield idx, blk, heading
+
+
+def _row_skipped(row: list[Any]) -> bool:
+    text = " ".join(str(c) for c in row if isinstance(c, str))
+    return _has_history_word(text) or _has_word(text, _NONHISTORY_GUARD_WORDS)
+
+
+def _block_location(ch: dict[str, Any], idx: int, blk: dict[str, Any]) -> str:
+    num = blk.get("block")
+    extra = f"(block={num})" if num is not None else ""
+    return f"{ch['role']}/{ch['key']} 第{idx + 1}块{extra}"
+
+
+def _cert_no_columns(header: list[Any]) -> set[int]:
+    out: set[int] = set()
+    for idx, cell in enumerate(header):
+        if isinstance(cell, str):
+            compact = re.sub(r"[\s:：*()（）【】]+", "", cell)
+            if any(w in compact for w in _CERT_NO_HEADER_WORDS):
+                out.add(idx)
+    return out
+
+
+def _cert_desc_columns(header: list[Any], exclude: set[int]) -> set[int]:
+    out: set[int] = set()
+    for idx, cell in enumerate(header):
+        if idx in exclude or not isinstance(cell, str):
+            continue
+        if any(w in cell for w in _CERT_HEADER_KEYWORDS):
+            out.add(idx)
+    return out
+
+
+def _flatten_text(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return " ".join(_flatten_text(v) for v in value)
+    if isinstance(value, dict):
+        return " ".join(_flatten_text(v) for v in value.values())
+    return ""
+
+
+def _convert_to_placeholder(container: dict[str, Any], role: str, name: str, reason: str, loc: str, notes: list[str]) -> None:
+    for key in ("group_id", "evidence_id", "evidence_ids"):
+        container.pop(key, None)
+    container["placeholder"] = _pending_evidence(role, name)
+    notes.append(f"{loc}：{reason}")
+
+
+def _sync_evidence_card(
+    blk: dict[str, Any], heading: str, swaps: list[dict[str, Any]], frozen_ids: set[str], loc: str,
+) -> tuple[bool, list[str]]:
+    headers = blk.get("header_rows") if isinstance(blk.get("header_rows"), list) else []
+    cap = str(blk.get("caption") or "")
+    head_txt = _flatten_text(headers)
+    if _has_history_word(head_txt + " " + cap) or _has_word(head_txt + " " + cap, _NONHISTORY_GUARD_WORDS):
+        return False, []
+    sel_keys = [k for k in ("group_id", "evidence_ids", "evidence_id", "placeholder") if blk.get(k) not in (None, "", [], {})]
+    affected: list[dict[str, Any]] = []
+    for sw in swaps:
+        role_row = any(isinstance(row, list) and _role_in_text(sw["role"], _flatten_text(row)) for row in headers)
+        old_present = bool(sw.get("old_name")) and sw["old_name"] in head_txt
+        new_present = bool(sw["new"].get("person_name")) and sw["new"]["person_name"] in head_txt
+        if (role_row and (old_present or new_present or sel_keys)) or (
+            _role_in_text(sw["role"], heading) and (old_present or new_present or sel_keys or cap)
+        ) or (sw.get("old_group_id") and str(blk.get("group_id") or "") == sw["old_group_id"]):
+            if all(sw is not x for x in affected):
+                affected.append(sw)
+    if not affected:
+        return False, []
+    changed = False
+    notes: list[str] = []
+    for ri, row in enumerate(headers):
+        if not isinstance(row, list):
+            continue
+        row_txt = _flatten_text(row)
+        ctx = f"{heading} {row_txt}"
+        for ci, cell in enumerate(row):
+            if isinstance(cell, str):
+                new_cell, rs, _applied = _rewrite_text(cell, ctx, swaps)
+                if new_cell != cell:
+                    row[ci] = new_cell
+                    changed = True
+                notes.extend(f"{loc} header_rows[{ri}][{ci}]：{r}" for r in rs)
+    if cap:
+        new_cap, rs, _applied = _rewrite_text(cap, heading, swaps)
+        if new_cap != cap:
+            blk["caption"] = new_cap
+            changed = True
+        notes.extend(f"{loc} caption：{r}" for r in rs)
+    sw = affected[0]
+    if len(sel_keys) != 1:
+        _convert_to_placeholder(blk, sw["role"], sw["new"]["person_name"], "证据卡选择字段不唯一或缺失，已转占位待核", loc, notes)
+        return True, notes
+    key = sel_keys[0]
+    if key == "placeholder":
+        notes.append(f"{loc}：证据卡仍为占位待核")
+    elif key in ("evidence_id", "evidence_ids"):
+        _convert_to_placeholder(blk, sw["role"], sw["new"]["person_name"], "旧人员证据ID无法安全映射，已转占位待核", loc, notes)
+        changed = True
+    else:
+        gid = str(blk.get("group_id") or "")
+        hits = [x for x in swaps if x.get("old_group_id") and gid == x["old_group_id"]]
+        if len(hits) == 1 and hits[0]["new"].get("group_id") in frozen_ids:
+            blk["group_id"] = hits[0]["new"]["group_id"]
+            changed = True
+        elif len(hits) == 1 or len(hits) > 1:
+            h = hits[0]
+            reason = "新人员组未在冻结清单内" if len(hits) == 1 else "旧人员组存在多个去向"
+            _convert_to_placeholder(blk, h["role"], h["new"]["person_name"], f"{reason}，已转占位待核", loc, notes)
+            changed = True
+        elif gid not in {x["new"].get("group_id") for x in affected}:
+            _convert_to_placeholder(blk, sw["role"], sw["new"]["person_name"], "旧人员组归属不确定，已转占位待核", loc, notes)
+            changed = True
+    return changed, notes
+
+
+def _sync_image_grid(
+    blk: dict[str, Any], heading: str, swaps: list[dict[str, Any]], frozen_ids: set[str], loc: str,
+) -> tuple[bool, list[str]]:
+    cells = blk.get("cells")
+    if not isinstance(cells, list):
+        return False, []
+    changed = False
+    notes: list[str] = []
+    for ci, cell in enumerate(cells):
+        if not isinstance(cell, dict):
+            continue
+        cloc = f"{loc} cells[{ci}]"
+        label = str(cell.get("label") or "")
+        if _has_history_word(label) or _has_word(label, _NONHISTORY_GUARD_WORDS):
+            continue
+        keys = [k for k in ("group_id", "evidence_id", "evidence_ids", "placeholder") if cell.get(k) not in (None, "", [], {})]
+        affected: list[dict[str, Any]] = []
+        for sw in swaps:
+            if _role_in_text(sw["role"], label) or (
+                _role_in_text(sw["role"], heading) and (keys or (sw.get("old_name") and sw["old_name"] in label))
+            ) or (sw.get("old_group_id") and str(cell.get("group_id") or "") == sw["old_group_id"]):
+                if all(sw is not x for x in affected):
+                    affected.append(sw)
+        if not affected:
+            continue
+        if label:
+            new_label, rs, _applied = _rewrite_text(label, f"{heading} {label}", swaps)
+            if new_label != label:
+                cell["label"] = new_label
+                changed = True
+            notes.extend(f"{cloc} label：{r}" for r in rs)
+        sw = affected[0]
+        if len(keys) != 1:
+            _convert_to_placeholder(cell, sw["role"], sw["new"]["person_name"], "图片格证据选择不唯一或缺失，已转占位待核", cloc, notes)
+            changed = True
+            continue
+        key = keys[0]
+        if key == "placeholder":
+            notes.append(f"{cloc}：图片格仍为占位待核")
+        elif key in ("evidence_id", "evidence_ids"):
+            _convert_to_placeholder(cell, sw["role"], sw["new"]["person_name"], "旧人员证据ID无法安全映射，已转占位待核", cloc, notes)
+            changed = True
+        else:
+            gid = str(cell.get("group_id") or "")
+            hits = [x for x in swaps if x.get("old_group_id") and gid == x["old_group_id"]]
+            if len(hits) == 1 and hits[0]["new"].get("group_id") in frozen_ids:
+                cell["group_id"] = hits[0]["new"]["group_id"]
+                changed = True
+            elif len(hits) >= 1:
+                h = hits[0]
+                reason = "新人员组未在冻结清单内" if len(hits) == 1 else "旧人员组存在多个去向"
+                _convert_to_placeholder(cell, h["role"], h["new"]["person_name"], f"{reason}，已转占位待核", cloc, notes)
+                changed = True
+            elif gid not in {x["new"].get("group_id") for x in affected}:
+                _convert_to_placeholder(cell, sw["role"], sw["new"]["person_name"], "旧人员组归属不确定，已转占位待核", cloc, notes)
+                changed = True
+    return changed, notes
+
+
 def apply_confirmation_to_draft(
     db_path: Path,
     manifest_obj: dict[str, Any],
@@ -778,21 +1151,25 @@ def apply_confirmation_to_draft(
     frozen_group_ids = {
         g["group_id"] for g in (manifest_obj.get("groups") or []) if isinstance(g, dict) and g.get("group_id")
     }
-    group_by_name: dict[str, tuple[str, str]] = {}
+    name_group_pairs: dict[str, set[tuple[str, str]]] = {}
     for g in (manifest_obj.get("groups") or []):
         if isinstance(g, dict) and g.get("category") == "personnel_social_security" and g.get("group_id"):
             gid = str(g["group_id"])
             gk = gid.removeprefix("library-group-personnel_social_security-")
             sname = _short_person_name(g.get("title"))
             if sname:
-                group_by_name[sname] = (gk, gid)
+                name_group_pairs.setdefault(sname, set()).add((gk, gid))
     for ev in (manifest_obj.get("evidence") or []):
         if isinstance(ev, dict) and ev.get("category") == "personnel_social_security" and ev.get("group_id"):
             sf = ev.get("structured_facts") or {}
             if isinstance(sf, dict) and sf.get("person_name"):
                 gid = str(ev["group_id"])
                 gk = gid.removeprefix("library-group-personnel_social_security-")
-                group_by_name[_short_person_name(sf["person_name"])] = (gk, gid)
+                sname = _short_person_name(sf["person_name"])
+                if sname:
+                    name_group_pairs.setdefault(sname, set()).add((gk, gid))
+    group_by_name = {sname: next(iter(pairs)) for sname, pairs in name_group_pairs.items() if len(pairs) == 1}
+    ambiguous_person_names = {sname for sname, pairs in name_group_pairs.items() if len(pairs) > 1}
 
     enriched_pers: list[dict[str, Any]] = []
     for p in pers_list:
@@ -836,7 +1213,7 @@ def apply_confirmation_to_draft(
                 "role": role, "key": key, "position": int(pos), "body": body, "rev": int(rev), "dirty": False,
             })
 
-        # Discover prior role holders from previous confirmed_summary meta, frozen authorizations, and body tables.
+        # Discover prior role holders (heading/history aware; never read historical tables as proposed holders).
         prior_list = _prior_role_assignments(manifest_obj, prev_meta)
         role_table_holders: list[dict[str, str]] = []
         for ch in parsed_chapters:
@@ -845,11 +1222,13 @@ def apply_confirmation_to_draft(
             blocks = ch["body"].get("blocks") if isinstance(ch["body"], dict) else None
             if not isinstance(blocks, list):
                 continue
-            for blk in blocks:
-                if not isinstance(blk, dict) or blk.get("type") != "table" or not isinstance(blk.get("rows"), list):
+            for _idx, blk, _heading in _iter_live_blocks(blocks):
+                if blk.get("type") != "table" or not isinstance(blk.get("rows"), list):
                     continue
                 trows = blk["rows"]
                 if len(trows) < 2 or not isinstance(trows[0], list):
+                    continue
+                if _has_history_word(_flatten_text(trows[0])):
                     continue
                 cols = _detect_personnel_table_cols(trows[0])
                 if cols is None:
@@ -858,26 +1237,46 @@ def apply_confirmation_to_draft(
                 for rdata in trows[1:]:
                     if not isinstance(rdata, list) or max(r_col, n_col) >= len(rdata):
                         continue
+                    if _has_word(" ".join(str(c) for c in rdata if isinstance(c, str)), _HISTORY_WORDS):
+                        continue
                     r_txt = str(rdata[r_col] or "").strip()
                     n_txt = _short_person_name(str(rdata[n_col] or "").strip())
                     if not r_txt or not n_txt or _BLANK_CELL_RE.fullmatch(n_txt):
                         continue
                     gk, gid = group_by_name.get(n_txt, ("", ""))
-                    role_table_holders.append({"role": r_txt, "group_key": gk, "group_id": gid, "person_name": n_txt})
+                    role_table_holders.append({
+                        "role": r_txt, "group_key": gk, "group_id": gid, "person_name": n_txt,
+                        "group_ambiguous": n_txt in ambiguous_person_names,
+                    })
 
         new_group_ids = {p["group_id"] for p in enriched_pers}
         new_person_names = {p["person_name"] for p in enriched_pers if p["person_name"]}
 
         swaps: list[dict[str, Any]] = []
+        binding_notes: list[tuple[str, str]] = []
         used_prior_idx: set[int] = set()
         for new_p in enriched_pers:
             old_match = None
-            # Prefer matching live table holder first (handles upgrading a draft where confirmed_pack was previously appended).
-            for cand in role_table_holders:
-                if _roles_match(cand["role"], new_p["role"]) and cand["person_name"] != new_p["person_name"]:
-                    old_match = cand
-                    break
-            if old_match is None:
+            same_live = [
+                c for c in role_table_holders
+                if _roles_match(c["role"], new_p["role"]) and c["person_name"] == new_p["person_name"]
+            ]
+            cands = [
+                c for c in role_table_holders
+                if _roles_match(c["role"], new_p["role"]) and c["person_name"] != new_p["person_name"]
+            ]
+            if len(cands) == 1:
+                old_match = cands[0]
+            elif len(cands) > 1:
+                with_gid = [c for c in cands if c.get("group_id")]
+                if len(with_gid) == 1:
+                    old_match = with_gid[0]
+                else:
+                    binding_notes.append((
+                        f"岗位「{new_p['role']}」",
+                        "当前人员表存在多个人选且套包不唯一，未自动替换原件",
+                    ))
+            if old_match is None and not cands and not same_live:
                 for pi, cand in enumerate(prior_list):
                     if pi in used_prior_idx:
                         continue
@@ -886,6 +1285,16 @@ def apply_confirmation_to_draft(
                         if cand["group_id"] != new_p["group_id"] or cand["person_name"] != new_p["person_name"]:
                             old_match = cand
                         break
+            elif old_match is None and same_live:
+                unclear_same = [
+                    c for c in same_live
+                    if c.get("group_ambiguous") or (c.get("group_id") and c["group_id"] != new_p["group_id"])
+                ]
+                if unclear_same:
+                    binding_notes.append((
+                        f"岗位「{new_p['role']}」",
+                        f"当前人员与本次人选同名「{new_p['person_name']}」但存在多套包/套包不一致，未自动替换原件",
+                    ))
             if old_match is not None and (old_match.get("group_id") != new_p["group_id"] or old_match.get("person_name") != new_p["person_name"]):
                 old_gid = old_match.get("group_id") or ""
                 old_name = old_match.get("person_name") or ""
@@ -901,6 +1310,7 @@ def apply_confirmation_to_draft(
                     "old_name": old_name,
                     "new": new_p,
                     "unique_out": unique_out,
+                    "old_ambiguous": bool(old_match.get("group_ambiguous")),
                 })
 
         slot_fills = 0
@@ -909,6 +1319,21 @@ def apply_confirmation_to_draft(
         text_updates = 0
         prose_review_notes: list[str] = []
         skipped_unfrozen: list[str] = []
+        uncertain_notes: list[str] = []
+
+        def add_note(loc: str, reason: str) -> None:
+            item = f"{loc}：{reason}"
+            if item not in uncertain_notes:
+                uncertain_notes.append(item)
+
+        for note_loc, note_reason in binding_notes:
+            add_note(note_loc, note_reason)
+        for sw in swaps:
+            if sw.get("old_ambiguous"):
+                add_note(
+                    f"岗位「{sw['role']}」",
+                    f"旧人选「{sw['old_name']}」存在同名多套包，无法定位原套包，未自动替换原件",
+                )
 
         # Step 1: Apply in-place personnel swaps and conservative parameter slot fills across bid chapters.
         for ch in parsed_chapters:
@@ -921,158 +1346,264 @@ def apply_confirmation_to_draft(
                     slot_fills += filled_now
                     ch["dirty"] = True
 
-                # In-place update personnel summary tables for every assigned role that changed or was blank.
-                for blk in blocks:
-                    if not isinstance(blk, dict):
-                        continue
+                for bi, blk, heading in _iter_live_blocks(blocks):
+                    loc = _block_location(ch, bi, blk)
                     btype = blk.get("type")
-                    if btype == "table" and isinstance(blk.get("rows"), list) and len(blk["rows"]) >= 2:
-                        cols = _detect_personnel_table_cols(blk["rows"][0])
-                        if cols is None:
-                            continue
-                        r_col, n_col, c_col, note_col = cols
-                        for rdata in blk["rows"][1:]:
-                            if not isinstance(rdata, list) or max(r_col, n_col) >= len(rdata):
-                                continue
-                            cell_role = str(rdata[r_col] or "").strip()
-                            cell_name = _short_person_name(str(rdata[n_col] or "").strip())
-                            if not cell_role:
-                                continue
-                            matched_new = None
-                            for p in enriched_pers:
-                                if _roles_match(cell_role, p["role"]):
-                                    matched_new = p
-                                    break
-                            if matched_new is None:
-                                continue
-                            if cell_name == matched_new["person_name"]:
-                                continue
-                            rdata[n_col] = matched_new["person_name"]
-                            facts = matched_new["_facts"]
-                            if c_col is not None and c_col < len(rdata):
-                                rdata[c_col] = facts["cert_text"]
-                            if note_col is not None and note_col < len(rdata):
-                                cur_note = str(rdata[note_col] or "")
-                                extra = f"（{matched_new['note']}）" if matched_new.get("note") else ""
-                                if "经办预选" in cur_note:
-                                    rdata[note_col] = cur_note.replace("经办预选", f"经办确认{extra}", 1)
-                                elif extra and matched_new["note"] not in cur_note:
-                                    rdata[note_col] = (cur_note + extra).strip()
-                            table_updates += 1
-                            ch["dirty"] = True
 
-                    elif btype == "group" and blk.get("group_id") and swaps:
-                        gid = str(blk["group_id"])
+                    if (
+                        btype == "table"
+                        and isinstance(blk.get("rows"), list)
+                        and len(blk["rows"]) >= 2
+                        and not (
+                            isinstance(blk["rows"][0], list)
+                            and _has_history_word(_flatten_text(blk["rows"][0]))
+                        )
+                    ):
+                        header = blk["rows"][0]
+                        cols = _detect_personnel_table_cols(header) if isinstance(header, list) else None
+                        if cols is not None:
+                            r_col, n_col, _c_col, note_col = cols
+                            cert_no_cols = _cert_no_columns(header)
+                            cert_desc_cols = _cert_desc_columns(header, {r_col, n_col, note_col} | cert_no_cols)
+                            for ri, rdata in enumerate(blk["rows"][1:], start=1):
+                                if not isinstance(rdata, list) or max(r_col, n_col) >= len(rdata):
+                                    continue
+                                if _row_skipped(rdata):
+                                    continue
+                                cell_role = str(rdata[r_col] or "").strip()
+                                if not cell_role:
+                                    continue
+                                matches = [p for p in enriched_pers if _roles_match(cell_role, p["role"])]
+                                if len(matches) > 1:
+                                    add_note(f"{loc} 第{ri + 1}行", f"岗位「{cell_role}」对应多个人选，未自动改写")
+                                    continue
+                                if not matches:
+                                    continue
+                                matched_new = matches[0]
+                                facts = matched_new["_facts"]
+                                new_name = matched_new["person_name"]
+                                cur_name = _short_person_name(str(rdata[n_col] or "").strip())
+                                row_loc = f"{loc} 第{ri + 1}行"
+                                if cur_name != new_name:
+                                    rdata[n_col] = new_name
+                                    for ci in cert_desc_cols:
+                                        if ci < len(rdata):
+                                            rdata[ci] = facts["cert_text"]
+                                    for ci in cert_no_cols:
+                                        if ci < len(rdata):
+                                            cno = facts.get("certificate_no")
+                                            rdata[ci] = cno if cno else _pending_cert(new_name)
+                                            if not cno:
+                                                add_note(row_loc, f"「{new_name}」证书编号无唯一来源，已写待办")
+                                    if note_col is not None and note_col < len(rdata):
+                                        cur_note = str(rdata[note_col] or "")
+                                        extra = f"（{matched_new['note']}）" if matched_new.get("note") else ""
+                                        if "经办预选" in cur_note:
+                                            rdata[note_col] = cur_note.replace("经办预选", f"经办确认{extra}", 1)
+                                        elif extra and matched_new["note"] not in cur_note:
+                                            rdata[note_col] = (cur_note + extra).strip()
+                                    table_updates += 1
+                                    ch["dirty"] = True
+                                else:
+                                    for ci in cert_no_cols:
+                                        if ci < len(rdata) and _is_pending(rdata[ci]):
+                                            add_note(row_loc, f"「{new_name}」证书编号仍待核")
+                        else:
+                            cert_no_cols = _cert_no_columns(header) if isinstance(header, list) else set()
+                            if cert_no_cols:
+                                for ri, rdata in enumerate(blk["rows"][1:], start=1):
+                                    if not isinstance(rdata, list) or _row_skipped(rdata):
+                                        continue
+                                    row_txt = " ".join(str(c) for c in rdata if isinstance(c, str))
+                                    row_loc = f"{loc} 第{ri + 1}行"
+                                    sws = [sw for sw in swaps if _role_in_text(sw["role"], row_txt)]
+                                    if len(sws) > 1:
+                                        add_note(row_loc, "岗位对应多个替换去向，未自动改写")
+                                        continue
+                                    if len(sws) != 1:
+                                        continue
+                                    sw = sws[0]
+                                    row_has_old = (
+                                        (sw.get("old_name") and sw["old_name"] in row_txt)
+                                        or (
+                                            sw.get("old_group_id")
+                                            and _identifier_in_text(str(sw["old_group_id"]), row_txt)
+                                        )
+                                    )
+                                    if not row_has_old:
+                                        continue
+                                    changed_row = False
+                                    for ci, val in enumerate(rdata):
+                                        if isinstance(val, str) and ci not in cert_no_cols and sw["old_name"] in val:
+                                            nv = _simultaneous_replace(val, {sw["old_name"]: sw["new"]["person_name"]})
+                                            if nv != val:
+                                                rdata[ci] = nv
+                                                changed_row = True
+                                    for ci in cert_no_cols:
+                                        if ci < len(rdata) and isinstance(rdata[ci], str):
+                                            cno = sw["new"]["_facts"].get("certificate_no")
+                                            nv = cno if cno else _pending_cert(sw["new"]["person_name"])
+                                            if rdata[ci] != nv:
+                                                rdata[ci] = nv
+                                                changed_row = True
+                                            if not cno:
+                                                add_note(row_loc, f"「{sw['new']['person_name']}」证书编号无唯一来源，已写待办")
+                                    if changed_row:
+                                        table_updates += 1
+                                        ch["dirty"] = True
+
+                    elif btype == "group" and swaps:
+                        gid = str(blk.get("group_id") or "")
+                        gkey = str(blk.get("group_key") or "")
                         cap = str(blk.get("caption") or "")
-                        for sw in swaps:
-                            if not sw["old_group_id"] or gid != sw["old_group_id"]:
-                                continue
-                            if not sw["unique_out"] and not _caption_matches_role(cap, sw["role"]):
-                                continue
-                            new_p = sw["new"]
-                            if new_p["group_id"] in frozen_group_ids:
-                                blk["group_id"] = new_p["group_id"]
-                                blk["caption"] = _build_group_caption(cap, sw["role"], new_p["_facts"])
-                                group_swaps += 1
-                                ch["dirty"] = True
+                        hits = [sw for sw in swaps if sw.get("old_group_id") and gid and gid == sw["old_group_id"]]
+                        if not hits and not gid and gkey:
+                            hits = [sw for sw in swaps if sw.get("old_group_key") and gkey == sw["old_group_key"]]
+                        if len(hits) > 1:
+                            add_note(loc, "人员组存在多个替换去向，未自动改写")
+                        elif len(hits) == 1:
+                            sw = hits[0]
+                            other_role = any(o is not sw and _role_in_text(o["role"], cap) for o in swaps)
+                            if cap and other_role and not _caption_matches_role(cap, sw["role"]):
+                                add_note(loc, f"人员组「{gid or gkey}」标题岗位不一致，未自动改写")
                             else:
-                                blk.clear()
-                                blk["type"] = "p"
-                                blk["text"] = (
-                                    f"【待办-P2：原拟派{_short_role_label(sw['role'])}{sw['old_name']}已更换为"
-                                    f"{new_p['person_name']}，新套包（{new_p['group_key']}）未在父版快照内，"
-                                    "请发起全新生成或线下补插原件】"
-                                )
-                                skipped_unfrozen.append(f"人员「{new_p['person_name']}」({new_p['group_key']})")
-                                group_swaps += 1
-                                ch["dirty"] = True
-                            break
+                                new_p = sw["new"]
+                                if new_p["group_id"] in frozen_group_ids:
+                                    blk["group_id"] = new_p["group_id"]
+                                    if "group_key" in blk:
+                                        blk["group_key"] = new_p["group_key"]
+                                    blk["caption"] = _build_group_caption(cap, sw["role"], new_p["_facts"])
+                                    group_swaps += 1
+                                    ch["dirty"] = True
+                                else:
+                                    blk.clear()
+                                    blk["type"] = "p"
+                                    blk["text"] = (
+                                        f"【待办-P2：原拟派{_short_role_label(sw['role'])}{sw['old_name']}已更换为"
+                                        f"{new_p['person_name']}，新套包（{new_p['group_key']}）未在父版快照内，"
+                                        "请发起全新生成或线下补插原件】"
+                                    )
+                                    skipped_unfrozen.append(f"人员「{new_p['person_name']}」({new_p['group_key']})")
+                                    group_swaps += 1
+                                    ch["dirty"] = True
 
-                    elif btype == "source_table" and isinstance(blk.get("fills"), list) and swaps:
-                        for fitem in blk["fills"]:
+                    if btype == "source_table" and isinstance(blk.get("fills"), list):
+                        for fi, fitem in enumerate(blk["fills"]):
                             if not isinstance(fitem, list) or len(fitem) < 3 or not isinstance(fitem[2], str):
                                 continue
                             txt = fitem[2]
-                            for sw in swaps:
-                                if not sw["unique_out"] or len(sw["old_name"]) < 2:
-                                    continue
-                                if sw["old_name"] in txt:
-                                    fitem[2] = txt.replace(sw["old_name"], sw["new"]["person_name"])
-                                    txt = fitem[2]
-                                    text_updates += 1
-                                    ch["dirty"] = True
-
-                    elif btype == "p" and isinstance(blk.get("text"), str) and swaps:
-                        txt = blk["text"]
-                        if any(h in txt for h in _PERF_CONTEXT_HINTS):
-                            continue
-                        orig = txt
-                        for sw in swaps:
-                            if not sw["unique_out"] or len(sw["old_name"]) < 2:
+                            if _has_word(txt, _HISTORY_WORDS):
                                 continue
-                            touched = False
-                            if sw["old_group_id"] and sw["old_group_id"] in txt:
-                                txt = txt.replace(sw["old_group_id"], sw["new"]["group_id"])
-                                touched = True
-                            if sw["old_group_key"]:
-                                updated_gk = re.sub(
-                                    rf"(?<![A-Za-z0-9_-]){re.escape(sw['old_group_key'])}(?![A-Za-z0-9_-])",
-                                    sw["new"]["group_key"],
-                                    txt,
+                            new_txt, rs, _applied = _rewrite_text(txt, heading, swaps, allow_orphan_cert=True)
+                            for r in rs:
+                                add_note(f"{loc} fills[{fi}]", r)
+                            if new_txt != txt:
+                                fitem[2] = new_txt
+                                text_updates += 1
+                                ch["dirty"] = True
+
+                    if isinstance(blk.get("cell_edits"), list):
+                        for ei, item in enumerate(blk["cell_edits"]):
+                            if not isinstance(item, list) or len(item) < 2 or not isinstance(item[-1], str):
+                                continue
+                            txt = item[-1]
+                            if _has_word(txt, _HISTORY_WORDS):
+                                continue
+                            new_txt, rs, _applied = _rewrite_text(txt, heading, swaps, allow_orphan_cert=True)
+                            for r in rs:
+                                add_note(f"{loc} cell_edits[{ei}]", r)
+                            if new_txt != txt:
+                                item[-1] = new_txt
+                                text_updates += 1
+                                ch["dirty"] = True
+
+                    if btype == "source_section" and isinstance(blk.get("edits"), list):
+                        for ei, item in enumerate(blk["edits"]):
+                            if not isinstance(item, list) or len(item) < 2 or not isinstance(item[-1], str):
+                                continue
+                            txt = item[-1]
+                            if _has_word(txt, _HISTORY_WORDS):
+                                continue
+                            new_txt, rs, _applied = _rewrite_text(txt, heading, swaps, allow_orphan_cert=True)
+                            for r in rs:
+                                add_note(f"{loc} edits[{ei}]", r)
+                            if new_txt != txt:
+                                item[-1] = new_txt
+                                text_updates += 1
+                                ch["dirty"] = True
+
+                    if btype == "p" and isinstance(blk.get("text"), str):
+                        orig = blk["text"]
+                        new_txt, rs, applied = _rewrite_text(orig, heading, swaps)
+                        for r in rs:
+                            add_note(loc, r)
+                        if new_txt != orig:
+                            blk["text"] = new_txt
+                            text_updates += 1
+                            ch["dirty"] = True
+                            if any(h in orig for h in _CERT_PROSE_HINTS) and applied:
+                                sw = applied[0]
+                                note = (
+                                    f"正文 {ch['key']} 段落已将「{sw['old_name']}」同步为「{sw['new']['person_name']}」，"
+                                    "请人工复核该段附带的证书/编号描述。"
                                 )
-                                if updated_gk != txt:
-                                    txt = updated_gk
-                                    touched = True
-                            if sw["old_name"] in txt:
-                                txt = txt.replace(sw["old_name"], sw["new"]["person_name"])
-                                touched = True
-                            if touched and any(h in orig for h in _CERT_PROSE_HINTS):
-                                note = f"正文 {ch['key']} 段落已将「{sw['old_name']}」同步为「{sw['new']['person_name']}」，请人工复核该段附带的证书/编号描述。"
                                 if note not in prose_review_notes:
                                     prose_review_notes.append(note)
-                        if txt != orig:
-                            blk["text"] = txt
-                            text_updates += 1
+
+                    if btype == "evidence_card":
+                        changed, notes = _sync_evidence_card(blk, heading, swaps, frozen_group_ids, loc)
+                        for n in notes:
+                            if n not in uncertain_notes:
+                                uncertain_notes.append(n)
+                        if changed:
+                            ch["dirty"] = True
+
+                    if btype == "image_grid":
+                        changed, notes = _sync_image_grid(blk, heading, swaps, frozen_group_ids, loc)
+                        for n in notes:
+                            if n not in uncertain_notes:
+                                uncertain_notes.append(n)
+                        if changed:
                             ch["dirty"] = True
 
             elif ch["role"] == "issues" and swaps:
-                for blk in blocks:
-                    if not isinstance(blk, dict):
-                        continue
-                    targets = []
+                for bi, blk, heading in _iter_live_blocks(blocks):
+                    loc = _block_location(ch, bi, blk)
                     if blk.get("type") == "p" and isinstance(blk.get("text"), str):
-                        targets.append(("p", blk, None))
-                    elif blk.get("type") == "table" and isinstance(blk.get("rows"), list):
-                        for rdata in blk["rows"]:
-                            if isinstance(rdata, list):
-                                for ci, val in enumerate(rdata):
-                                    if isinstance(val, str):
-                                        targets.append(("cell", rdata, ci))
-                    for kind_t, container, ci in targets:
-                        orig = container["text"] if kind_t == "p" else container[ci]
-                        txt = orig
-                        for sw in swaps:
-                            if not sw["unique_out"] or len(sw["old_name"]) < 2:
-                                continue
-                            if sw["old_group_id"] and sw["old_group_id"] in txt:
-                                txt = txt.replace(sw["old_group_id"], sw["new"]["group_id"])
-                            if sw["old_group_key"]:
-                                txt = re.sub(
-                                    rf"(?<![A-Za-z0-9_-]){re.escape(sw['old_group_key'])}(?![A-Za-z0-9_-])",
-                                    sw["new"]["group_key"],
-                                    txt,
-                                )
-                            if sw["old_name"] in txt:
-                                txt = txt.replace(sw["old_name"], sw["new"]["person_name"])
-                        if txt != orig:
-                            if kind_t == "p":
-                                container["text"] = txt
-                            else:
-                                container[ci] = txt
+                        orig = blk["text"]
+                        new_txt, rs, _applied = _rewrite_text(orig, heading, swaps)
+                        for r in rs:
+                            add_note(loc, r)
+                        if new_txt != orig:
+                            blk["text"] = new_txt
                             text_updates += 1
                             ch["dirty"] = True
+                    elif blk.get("type") == "table" and isinstance(blk.get("rows"), list):
+                        for ri, rdata in enumerate(blk["rows"]):
+                            if not isinstance(rdata, list) or _row_skipped(rdata):
+                                continue
+                            for ci, val in enumerate(rdata):
+                                if not isinstance(val, str):
+                                    continue
+                                new_txt, rs, _applied = _rewrite_text(val, heading, swaps)
+                                for r in rs:
+                                    add_note(f"{loc} 第{ri + 1}行第{ci + 1}格", r)
+                                if new_txt != val:
+                                    rdata[ci] = new_txt
+                                    text_updates += 1
+                                    ch["dirty"] = True
 
         # Persist modified body/issues chapters and compute mounted groups AFTER in-place swaps.
+        def _complete_group_mount(container: Any) -> str:
+            if not isinstance(container, dict):
+                return ""
+            gid = container.get("group_id")
+            if not isinstance(gid, str) or not gid.strip():
+                return ""
+            if any(container.get(k) not in (None, "", [], {}) for k in ("placeholder", "evidence_id", "evidence_ids")):
+                return ""
+            return gid
+
         already_mounted: set[str] = set()
         for ch in parsed_chapters:
             if ch["dirty"]:
@@ -1082,8 +1613,20 @@ def apply_confirmation_to_draft(
                 )
             if ch["role"] == "bid":
                 for blk in (ch["body"].get("blocks") or []):
-                    if isinstance(blk, dict) and blk.get("type") == "group" and blk.get("group_id"):
+                    if not isinstance(blk, dict):
+                        continue
+                    btype = blk.get("type")
+                    if btype == "group" and blk.get("group_id"):
                         already_mounted.add(str(blk["group_id"]))
+                    elif btype == "evidence_card":
+                        gid = _complete_group_mount(blk)
+                        if gid:
+                            already_mounted.add(gid)
+                    elif btype == "image_grid" and isinstance(blk.get("cells"), list):
+                        for cell in blk["cells"]:
+                            gid = _complete_group_mount(cell)
+                            if gid:
+                                already_mounted.add(gid)
 
         mounted_groups: list[str] = []
         pers_to_mount: list[dict[str, Any]] = []
@@ -1214,6 +1757,10 @@ def apply_confirmation_to_draft(
                 })
             for note in prose_review_notes:
                 issue_blocks.append({"type": "p", "text": f"【待办-P2：{note}】"})
+            if uncertain_notes:
+                issue_blocks.append({"type": "heading", "level": 2, "text": "不确定位置清单（未自动改写，请人工核对）"})
+                for note in uncertain_notes:
+                    issue_blocks.append({"type": "p", "text": f"【待办-P1：核对{note}】"})
             if skipped_unfrozen:
                 issue_blocks.append({
                     "type": "p",
@@ -1273,7 +1820,7 @@ def apply_confirmation_to_draft(
         "slot_fills": slot_fills,
         "mounted_groups": len(mounted_groups),
         "skipped_unfrozen_groups": skipped_unfrozen,
-        "warning_count": len(warnings),
+        "warning_count": len(warnings) + len(uncertain_notes),
     }
 
 

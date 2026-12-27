@@ -350,6 +350,13 @@ def test_numbered_commitment_clause_remains_in_its_section(equipment_tender, cla
 @pytest.mark.parametrize("suffix", ["：", ":格式自拟", "：（格式自拟，如有）", ": 如有", "：见附件2"])
 def test_commitment_colon_format_notes_leave_empty_shell_subject_to_check(equipment_tender, suffix):
     docs = _equipment_bid()
+    docs["issues"].append(("p0", [
+        {"type": "heading", "level": 1, "text": "P0 待办与风险"},
+        {"type": "table", "header_rows": 1, "rows": [
+            ["级别", "事项", "处理方式"],
+            ["P0", "经办编制承诺内容", guardrail.TODO_CLEAR_NOTICE],
+        ]},
+    ]))
     docs["bid"].append(("promise", [
         {"type": "p", "text": "（1）履约承诺书" + suffix},
         {"type": "p", "text": "【待办-P0：经办编制承诺内容】"},
@@ -745,7 +752,7 @@ def test_table_repeat_header_uses_original_form_and_explicit_override(
     block = {"type": form_type}
     if form_type == "source_table":
         monkeypatch.setattr(knowledge, "tender_table", lambda page, table: {"rows": rows})
-        block.update(page=1, table=1, fills=[[0, 0, "改填值"]])
+        block.update(page=1, table=1, fills=[[1, 0, "改填值"]])
     else:
         block["rows"] = rows
     if header_override is not None:
@@ -1145,7 +1152,9 @@ def test_landscape_table_is_between_a4_sections_with_continued_page_numbers(tmp_
     if kind == "table":
         block["rows"] = rows
     else:
-        monkeypatch.setattr(knowledge, "tender_table", lambda page, table: {"rows": rows})
+        source_rows = [list(row) for row in rows]
+        source_rows[1][1] = ""
+        monkeypatch.setattr(knowledge, "tender_table", lambda page, table: {"rows": source_rows})
         block.update(page=1, table=1, fills=[[1, 1, "已核填入"]])
     draft._check_block(block)
     with pytest.raises(ValueError, match="landscape"):
@@ -1496,7 +1505,13 @@ def test_guardrail_tiers_and_degraded_publish_pinning(semi_env, monkeypatch):
     assert guardrail.rule_tier("dangling_pageref") == "hard"
     assert guardrail.rule_tier("unknown_evidence") == "hard"
     assert guardrail.rule_tier("unknown_future_rule") == "hard"
-    assert guardrail.rule_tier("overreach_qualification") == "soft_high_risk"
+    for rule in (
+        "overreach_qualification", "overreach_score", "overreach_self_score_cell",
+        "overreach_qual_status_cell", "unapproved_identity", "unapproved_delivery_commitment",
+        "unverified_current_credit", "unapproved_quote",
+    ):
+        assert guardrail.rule_tier(rule) == "hard", rule
+        assert guardrail.summarize_tiers([{"rule": rule}])["degradable"] is False
     assert guardrail.rule_tier("missing_mandatory_fixed_amount") == "soft_high_risk"
     assert guardrail.rule_tier("missing_native_docx_response_form") == "soft_high_risk"
     assert guardrail.rule_tier("cover_date_filled") == "soft_warning"
@@ -1505,6 +1520,7 @@ def test_guardrail_tiers_and_degraded_publish_pinning(semi_env, monkeypatch):
     monkeypatch.setenv("DSH_BID_PUBLISH_MODE", "semi_finished")
     draft.call("draft_write", {"doc": "bid", "key": "cover", "order": 1, "blocks": [{"type": "title", "text": "投标文件"}]})
     draft.call("draft_write", {"doc": "bid", "key": "toc", "order": 2, "blocks": [{"type": "toc"}]})
+    draft.call("draft_write", {"doc": "bid", "key": "body", "order": 3, "blocks": [{"type": "p", "text": "我方提交商务响应文件。"}]})
     draft.call("draft_write", {"doc": "issues", "key": "todo", "order": 1, "blocks": [{"type": "p", "text": guardrail.TODO_CLEAR_NOTICE}]})
 
     soft_review = {
