@@ -36,6 +36,8 @@ export interface StructuredFactFieldSpec {
   placeholder?: string;
   options?: Array<{ value: string; label: string }>;
   maxLength?: number;
+  section?: string;
+  span2?: boolean;
 }
 
 export const PERSONNEL_STATUS_OPTIONS = {
@@ -49,18 +51,43 @@ export const PERSONNEL_STATUS_OPTIONS = {
   ],
 };
 
+export const PERSONNEL_GENDER_OPTIONS = [
+  { value: '', label: '— 未维护 —' },
+  { value: '男', label: '男' },
+  { value: '女', label: '女' },
+];
+
+export const PERSONNEL_EDUCATION_OPTIONS = [
+  { value: '', label: '— 未维护 —' },
+  { value: '博士', label: '博士' },
+  { value: '硕士', label: '硕士' },
+  { value: '本科', label: '本科' },
+  { value: '大专', label: '大专' },
+  { value: '中专及以下', label: '中专及以下' },
+];
+
+export const PERSONNEL_FACT_SECTIONS: Array<{ key: string; title: string; subtitle: string }> = [
+  { key: 'basic', title: '基础履历与学历', subtitle: '自动填充标书《主要人员简历表》姓名、性别、年龄、学历及毕业院校专业' },
+  { key: 'certs', title: '职称与注册执业资格', subtitle: '自动填充职称等级/专业、建造师执业资格与专业、安全考核证及 CP 等级' },
+  { key: 'status', title: '在职状态与可派管理', subtitle: '写标前自动排查离职与在建项目占用冲突' },
+  { key: 'proofs', title: '社保与劳动合同齐备度', subtitle: '用于社保时效检查与缺件预警' },
+];
+
 export const PERSONNEL_FACT_KEYS = ['employment_status', 'dispatch_status', 'current_project', 'available_after'] as const;
 
 export const STRUCTURED_FACT_SCHEMAS: Record<MaterialCategory, StructuredFactFieldSpec[]> = {
   performance_contract: [
     { key: 'contract_code', label: '合同编号', kind: 'text', placeholder: '例如：HT-24-01 / HT-2303C0103' },
     { key: 'client_name', label: '业主 / 采购单位', kind: 'text', placeholder: '例如：国家管网集团酒泉分公司' },
+    { key: 'client_contact_name', label: '发包人联系人', kind: 'text', placeholder: '选填，例如：张工 / 李主任（简历表发包人栏自动带出）' },
+    { key: 'client_contact_phone', label: '发包人联系电话', kind: 'text', placeholder: '选填，例如：0991-xxxxxxx 或手机号' },
     { key: 'contract_amount_wan', label: '合同金额（万元）', kind: 'number', placeholder: '例如：320.5' },
     { key: 'signed_year', label: '签订年份', kind: 'text', placeholder: '例如：2025' },
     { key: 'project_manager_name', label: '项目经理姓名', kind: 'text', placeholder: '合同/验收载明的项目负责人' },
+    { key: 'service_scope', label: '服务范围 / 专业', kind: 'text', placeholder: '例如：阴保运维、恒电位仪改造' },
     { key: 'service_start_date', label: '实际服务起始', kind: 'date' },
     { key: 'service_end_date', label: '实际服务结束', kind: 'date' },
-    { key: 'service_scope', label: '服务范围 / 专业', kind: 'text', placeholder: '例如：阴保运维、恒电位仪改造' },
+    { key: 'project_overview', label: '工程概况说明', kind: 'text', maxLength: 200, span2: true, placeholder: '简明一句话概括工程规模与内容（自动填入简历表“工程概况说明”栏）' },
     { key: 'page_role', label: '本件角色', kind: 'text', placeholder: '合同首页 / 金额页 / 签章页 / 发票 / 验收报告' },
     { key: 'has_contract_stamp', label: '包含合同签章页', kind: 'boolean' },
     { key: 'has_invoice', label: '包含发票', kind: 'boolean' },
@@ -68,22 +95,40 @@ export const STRUCTURED_FACT_SCHEMAS: Record<MaterialCategory, StructuredFactFie
     { key: 'has_acceptance', label: '包含竣工/交工验收', kind: 'boolean' },
   ],
   personnel_social_security: [
-    { key: 'person_name', label: '人员姓名', kind: 'text', placeholder: '拟派/在职人员姓名' },
-    { key: 'birth_month', label: '出生年月', kind: 'text', placeholder: '例如：1985-06（核验年龄）' },
-    { key: 'employment_status', label: '在职状态', kind: 'select', options: PERSONNEL_STATUS_OPTIONS.employment_status },
-    { key: 'dispatch_status', label: '当前可派状态', kind: 'select', options: PERSONNEL_STATUS_OPTIONS.dispatch_status },
-    { key: 'current_project', label: '在建 / 占用项目', kind: 'text', maxLength: 200 },
-    { key: 'available_after', label: '预计释放日期', kind: 'date' },
-    { key: 'role_title', label: '岗位 / 角色', kind: 'text', placeholder: '例如：项目负责人 / 技术负责人 / 安全员' },
-    { key: 'certificate_name', label: '证书名称', kind: 'text', placeholder: '例如：二级建造师 / 安全员C证 / CP3' },
-    { key: 'registered_major', label: '注册专业', kind: 'text', placeholder: '例如：机电工程 / 建筑工程 / 电力工程' },
-    { key: 'certificate_level', label: '职称 / 等级', kind: 'text', placeholder: '例如：高级工程师 / 二级' },
-    { key: 'certificate_no', label: '证书编号', kind: 'text', placeholder: '选填，原件核对编号' },
-    { key: 'initial_issue_date', label: '首次发证日期', kind: 'date' },
-    { key: 'social_security_period', label: '社保覆盖时段', kind: 'text', placeholder: '例如：2026-01 至 2026-06' },
-    { key: 'page_role', label: '本件角色', kind: 'text', placeholder: '身份证 / 学历证 / 职称证 / 执业证 / 劳动合同 / 社保' },
-    { key: 'has_social_security', label: '包含社保证明', kind: 'boolean' },
-    { key: 'has_labor_contract', label: '包含劳动合同', kind: 'boolean' },
+    // 基础履历与学历
+    { key: 'person_name', label: '人员姓名', kind: 'text', section: 'basic', placeholder: '拟派/在职人员姓名' },
+    { key: 'gender', label: '性别', kind: 'select', section: 'basic', options: PERSONNEL_GENDER_OPTIONS },
+    { key: 'birth_month', label: '出生年月', kind: 'text', section: 'basic', placeholder: '例如：1978-05（写标自动换算年龄）' },
+    { key: 'phone', label: '联系电话', kind: 'text', section: 'basic', placeholder: '选填，拟派人员常用手机号' },
+    { key: 'work_start_year', label: '参加工作年份', kind: 'text', section: 'basic', maxLength: 8, placeholder: '例如：2001（写标自动计算工作年限）' },
+    { key: 'education', label: '最高学历', kind: 'select', section: 'basic', options: PERSONNEL_EDUCATION_OPTIONS },
+    { key: 'graduation_year', label: '毕业年份', kind: 'text', section: 'basic', maxLength: 8, placeholder: '例如：2001（填入“____年毕业于”）' },
+    { key: 'graduation_school', label: '毕业院校', kind: 'text', section: 'basic', placeholder: '例如：中国石油大学（华东）' },
+    { key: 'graduation_major', label: '毕业专业', kind: 'text', section: 'basic', span2: true, placeholder: '例如：机电一体化技术 / 油气储运工程' },
+    // 职称与注册执业资格
+    { key: 'role_title', label: '常任岗位 / 角色', kind: 'text', section: 'certs', placeholder: '例如：项目经理 / 技术负责人 / 安全员' },
+    { key: 'title_level', label: '职称等级', kind: 'text', section: 'certs', placeholder: '例如：高级工程师 / 工程师（中级）' },
+    { key: 'title_major', label: '职称专业', kind: 'text', section: 'certs', placeholder: '例如：机电工程 / 石油化工 / 电气自动化' },
+    { key: 'title_cert_no', label: '职称证书编号', kind: 'text', section: 'certs', placeholder: '选填，职称证原件编号' },
+    { key: 'registered_cert_name', label: '注册执业资格', kind: 'text', section: 'certs', placeholder: '例如：二级注册建造师 / 一级注册建造师 / 注册安全工程师' },
+    { key: 'registered_major', label: '注册执业专业', kind: 'text', section: 'certs', placeholder: '例如：机电工程 / 建筑工程 / 市政公用工程' },
+    { key: 'registered_cert_no', label: '注册执业证号', kind: 'text', section: 'certs', placeholder: '例如：鲁23720192023xxxxx' },
+    { key: 'safety_cert_no', label: '安全生产考核合格证号', kind: 'text', section: 'certs', placeholder: '例如：鲁建安B(2023)8019853 / 建安C证' },
+    { key: 'cp_level', label: '阴保专项资质等级', kind: 'text', section: 'certs', placeholder: '例如：CP4 / CP3 / CP2 / NACE CP3' },
+    { key: 'initial_issue_date', label: '首次发证日期', kind: 'date', section: 'certs' },
+    { key: 'certificate_name', label: '其他证书名称（补充）', kind: 'text', section: 'certs', placeholder: '除上述外其他证书，如：高压电工证 / 无损检测证' },
+    { key: 'certificate_level', label: '其他证书等级', kind: 'text', section: 'certs', placeholder: '例如：二级 / 壹级' },
+    { key: 'certificate_no', label: '其他证书编号', kind: 'text', section: 'certs', placeholder: '选填，原件核对编号' },
+    // 在职状态与可派管理
+    { key: 'employment_status', label: '在职状态', kind: 'select', section: 'status', options: PERSONNEL_STATUS_OPTIONS.employment_status },
+    { key: 'dispatch_status', label: '当前可派状态', kind: 'select', section: 'status', options: PERSONNEL_STATUS_OPTIONS.dispatch_status },
+    { key: 'current_project', label: '在建 / 占用项目', kind: 'text', section: 'status', maxLength: 200 },
+    { key: 'available_after', label: '预计释放日期', kind: 'date', section: 'status' },
+    // 社保与劳动合同齐备度
+    { key: 'social_security_period', label: '社保覆盖时段', kind: 'text', section: 'proofs', span2: true, placeholder: '例如：2026-01 至 2026-06' },
+    { key: 'page_role', label: '本件角色', kind: 'text', section: 'proofs', placeholder: '身份证 / 学历证 / 职称证 / 执业证 / 劳动合同 / 社保' },
+    { key: 'has_social_security', label: '包含社保证明', kind: 'boolean', section: 'proofs' },
+    { key: 'has_labor_contract', label: '包含劳动合同', kind: 'boolean', section: 'proofs' },
   ],
   qualification_certificate: [
     { key: 'certificate_name', label: '资质 / 体系名称', kind: 'text', placeholder: '例如：防水防腐保温工程专业承包' },
@@ -118,21 +163,38 @@ export const STRUCTURED_FACT_SCHEMAS: Record<MaterialCategory, StructuredFactFie
 export const STRUCTURED_FACT_LABELS: Record<string, string> = {
   contract_code: '合同编号',
   client_name: '业主',
+  client_contact_name: '发包人联系人',
+  client_contact_phone: '发包人电话',
   contract_amount_wan: '合同额',
   signed_year: '年份',
   service_start_date: '服务起',
   service_end_date: '服务止',
   project_manager_name: '项目经理',
   service_scope: '专业范围',
+  project_overview: '工程概况',
   has_contract_stamp: '含签章',
   has_invoice: '含发票',
   has_award_notice: '含中标通知书',
   has_acceptance: '含验收报告',
   person_name: '姓名',
+  gender: '性别',
   birth_month: '出生年月',
+  phone: '联系电话',
+  work_start_year: '参加工作年份',
+  education: '学历',
+  graduation_year: '毕业年份',
+  graduation_school: '毕业院校',
+  graduation_major: '毕业专业',
   role_title: '岗位',
+  title_level: '职称',
+  title_major: '职称专业',
+  title_cert_no: '职称证号',
+  registered_cert_name: '注册资格',
+  registered_major: '注册专业',
+  registered_cert_no: '注册证号',
+  safety_cert_no: '安全考核证',
+  cp_level: '阴保等级',
   certificate_name: '证书',
-  registered_major: '专业',
   certificate_level: '等级',
   certificate_no: '证号',
   initial_issue_date: '首证日期',

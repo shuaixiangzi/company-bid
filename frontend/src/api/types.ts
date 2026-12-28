@@ -376,6 +376,9 @@ export interface PersonRelatedContractItem {
   contract_title: string;
   contract_code: string | null;
   client_name: string | null;
+  client_contact_name?: string | null;
+  client_contact_phone?: string | null;
+  project_overview?: string | null;
   sign_year: number | null;
   amount_wan: number | null;
   contract_status: MaterialStatus;
@@ -386,6 +389,24 @@ export interface PersonRelatedContractItem {
   evidence_source: PersonnelEvidenceSource;
   source_pages: number[];
   source_quote?: string | null;
+}
+
+export interface ExtractedResumeProjectHint {
+  project_name: string;
+  period: string;
+  role_name: string;
+  project_overview: string;
+  client_contact: string;
+}
+
+export interface PersonnelResumeExtractResponse {
+  source_filename: string;
+  file_type: string;
+  extraction_summary: string;
+  document_stats: Record<string, number | string | null>;
+  facts: Record<string, StructuredFactValue>;
+  field_count: number;
+  project_hints: ExtractedResumeProjectHint[];
 }
 
 export interface EntityPersonnelRolesResponse {

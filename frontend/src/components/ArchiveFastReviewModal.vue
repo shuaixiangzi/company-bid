@@ -161,12 +161,15 @@ const form = reactive({
   title: '',
   contract_code: '',
   client_name: '',
+  client_contact_name: '',
+  client_contact_phone: '',
   contract_amount_wan: '',
   signed_year: '',
   project_manager_name: '',
   service_start_date: '',
   service_end_date: '',
   service_scope: '',
+  project_overview: '',
   has_contract_stamp: false,
   has_invoice: false,
   has_acceptance: false,
@@ -329,6 +332,8 @@ function populateForm(item: FastReviewQueueItem | null) {
   form.title = item.title || '';
   form.contract_code = String(f.contract_code ?? item.contract_code ?? '');
   form.client_name = String(f.client_name ?? item.client_name ?? '');
+  form.client_contact_name = String(f.client_contact_name ?? '');
+  form.client_contact_phone = String(f.client_contact_phone ?? '');
   const rawAmt = f.contract_amount_wan ?? item.amount_wan;
   form.contract_amount_wan = rawAmt !== null && rawAmt !== undefined && rawAmt !== '' ? String(rawAmt) : '';
   const rawYr = f.signed_year ?? item.sign_year;
@@ -337,6 +342,7 @@ function populateForm(item: FastReviewQueueItem | null) {
   form.service_start_date = String(f.service_start_date ?? '');
   form.service_end_date = String(f.service_end_date ?? '');
   form.service_scope = String(f.service_scope ?? '');
+  form.project_overview = String(f.project_overview ?? '');
   form.has_contract_stamp = f.has_contract_stamp === true;
   form.has_invoice = f.has_invoice === true;
   form.has_acceptance = f.has_acceptance === true;
@@ -454,12 +460,15 @@ async function saveCurrent(verifyAndNext: boolean) {
   const factPayload: Record<string, StructuredFactValue | null> = {
     contract_code: form.contract_code.trim() || null,
     client_name: form.client_name.trim() || null,
+    client_contact_name: form.client_contact_name.trim() || null,
+    client_contact_phone: form.client_contact_phone.trim() || null,
     contract_amount_wan: amtVal,
     signed_year: yrRaw || null,
     project_manager_name: form.project_manager_name.trim() || null,
     service_start_date: form.service_start_date.trim() || null,
     service_end_date: form.service_end_date.trim() || null,
     service_scope: form.service_scope.trim() || null,
+    project_overview: form.project_overview.trim() || null,
     has_contract_stamp: form.has_contract_stamp,
     has_invoice: form.has_invoice,
     has_acceptance: form.has_acceptance,
@@ -874,6 +883,29 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown));
                 </div>
               </div>
 
+              <div class="grid-2">
+                <div class="field">
+                  <label class="field-label" for="fr-contact-name">发包人联系人（选填）</label>
+                  <input
+                    id="fr-contact-name"
+                    v-model="form.client_contact_name"
+                    class="input"
+                    maxlength="60"
+                    placeholder="甲方经办人/负责人姓名"
+                  />
+                </div>
+                <div class="field">
+                  <label class="field-label" for="fr-contact-phone">发包人联系电话（选填）</label>
+                  <input
+                    id="fr-contact-phone"
+                    v-model="form.client_contact_phone"
+                    class="input"
+                    maxlength="40"
+                    placeholder="简历表发包人栏自动带出"
+                  />
+                </div>
+              </div>
+
               <div class="field">
                 <label class="field-label" for="fr-scope">专业 / 工程范围</label>
                 <input
@@ -882,6 +914,17 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown));
                   class="input"
                   maxlength="200"
                   placeholder="例如：阴极保护材料采购、交流排流器施工"
+                />
+              </div>
+
+              <div class="field">
+                <label class="field-label" for="fr-overview">工程概况说明（选填）</label>
+                <input
+                  id="fr-overview"
+                  v-model="form.project_overview"
+                  class="input"
+                  maxlength="200"
+                  placeholder="简明概括规模与内容，供人员简历表自动引用"
                 />
               </div>
 

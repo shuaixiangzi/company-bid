@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { reactive, ref, watch } from 'vue';
+import { computed, reactive, ref, watch } from 'vue';
 import { Checkbox, DatePicker, Select, SelectOption } from 'ant-design-vue';
 import { api, ApiError } from '@/api/client';
 import type {
@@ -7,6 +7,7 @@ import type {
   AvailablePersonnelChoice,
   ContractPersonnelRoleCategory,
   ContractPersonnelRoleInput,
+  ExtractedResumeProjectHint,
   MaterialStatus,
   PersonnelBindingStatus,
   PersonnelEvidenceSource,
@@ -16,6 +17,8 @@ import type {
 import Icon from '@/components/Icon.vue';
 import { useToast } from '@/stores/toast';
 import {
+  PERSONNEL_FACT_SECTIONS,
+  STRUCTURED_FACT_LABELS,
   STRUCTURED_FACT_SCHEMAS,
   VERIFICATION_STATUS_META,
   categoryLabel,
@@ -34,6 +37,78 @@ const emit = defineEmits<{
 const toast = useToast();
 const saving = ref(false);
 const errorText = ref('');
+
+// AI smart-fill from uploaded old resume (.docx/.pdf) or certificate scan (.png/.jpg/.webp)
+const resumeFileInput = ref<HTMLInputElement | null>(null);
+const resumeExtracting = ref(false);
+const resumeExtractSummary = ref('');
+const resumeExtractSource = ref('');
+const resumeFilledLabels = ref<string[]>([]);
+const resumeProjectHints = ref<ExtractedResumeProjectHint[]>([]);
+const showProjectHints = ref(false);
+
+const personnelSectionGroups = computed(() => {
+  const schema = (STRUCTURED_FACT_SCHEMAS.personnel_social_security || []).filter((s) => s.key !== 'page_role');
+  return PERSONNEL_FACT_SECTIONS.map((sec) => ({
+    ...sec,
+    fields: schema.filter((s) => s.section === sec.key),
+  })).filter((g) => g.fields.length > 0);
+});
+
+function triggerResumeUpload() {
+  if (resumeExtracting.value || saving.value) return;
+  resumeFileInput.value?.click();
+}
+
+async function onResumeFileSelected(ev: Event) {
+  const input = ev.target as HTMLInputElement | null;
+  const file = input?.files?.[0];
+  if (input) input.value = '';
+  const ent = props.entity;
+  if (!file || !ent || ent.category !== 'personnel_social_security') return;
+
+  resumeExtracting.value = true;
+  errorText.value = '';
+  resumeExtractSummary.value = '';
+  resumeExtractSource.value = '';
+  resumeFilledLabels.value = [];
+  resumeProjectHints.value = [];
+  showProjectHints.value = false;
+  try {
+    const personHint = String(facts.person_name || ent.person_name || ent.title || '').trim();
+    const res = await api.extractPersonnelResume(file, {
+      person_name_hint: personHint || undefined,
+    });
+    const schemaKeys = new Set((STRUCTURED_FACT_SCHEMAS.personnel_social_security || []).map((s) => s.key));
+    const updatedLabels: string[] = [];
+    for (const [k, v] of Object.entries(res.facts || {})) {
+      if (!schemaKeys.has(k) || k === 'page_role') continue;
+      if (v === null || v === undefined || v === '') continue;
+      if (typeof v === 'boolean') {
+        facts[k] = v;
+      } else {
+        facts[k] = Array.isArray(v) ? v.join(', ') : String(v);
+      }
+      updatedLabels.push(STRUCTURED_FACT_LABELS[k] || k);
+    }
+    resumeExtractSource.value = res.source_filename || file.name;
+    resumeExtractSummary.value = res.extraction_summary || '已完成解析，请核对下方字段后点击保存。';
+    resumeFilledLabels.value = updatedLabels;
+    resumeProjectHints.value = res.project_hints || [];
+    if (updatedLabels.length > 0) {
+      toast.success(
+        `已自动回填 ${updatedLabels.length} 项履历字段`,
+        '请核对准确后点击底部「保存并标记已核验」',
+      );
+    } else {
+      toast.warning('未提取到可回填的新字段', res.extraction_summary || '请确认上传文件内容与当前人员匹配');
+    }
+  } catch (err) {
+    errorText.value = err instanceof ApiError ? err.message : '简历 / 证书智能解析失败，请稍后重试。';
+  } finally {
+    resumeExtracting.value = false;
+  }
+}
 
 interface EditablePersonnelRoleRow {
   localKey: string;
@@ -180,6 +255,11 @@ const facts = reactive<Record<string, string | boolean>>({});
 
 function initFromEntity(ent: ArchiveEntitySummary | null) {
   errorText.value = '';
+  resumeExtractSummary.value = '';
+  resumeExtractSource.value = '';
+  resumeFilledLabels.value = [];
+  resumeProjectHints.value = [];
+  showProjectHints.value = false;
   if (!ent) return;
   form.title = ent.title || '';
   form.status = ent.status;
@@ -381,13 +461,147 @@ async function submit(forceVerified: boolean) {
             </div>
           </div>
 
-          <div class="profile-section-card stack-sm">
+          <!-- One-click AI Resume / Certificate Smart-Fill for Personnel -->
+          <div
+            v-if="entity.category === 'personnel_social_security'"
+            class="profile-section-card stack-sm"
+            style="background: linear-gradient(135deg, rgba(180, 83, 9, 0.05), rgba(217, 119, 6, 0.03)); border-color: rgba(180, 83, 9, 0.22)"
+            data-testid="personnel-resume-smart-fill"
+          >
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap">
+              <div style="min-width: 0; flex: 1">
+                <div class="profile-section-title" style="display: flex; align-items: center; gap: 6px; margin-bottom: 2px">
+                  <Icon name="sparkles" :size="14" />
+                  <span>从旧简历 / 证书扫描件一键识别回填</span>
+                </div>
+                <div class="subtle" style="font-size: 11.5px">
+                  上传历史标书简历片段（<code>.docx</code>）、毕业证/建造师证/职称证/安全B证（<code>.pdf</code> / <code>.png</code> / <code>.jpg</code>），AI 仅回填原件明确字段并保留已填项，绝不编造。
+                </div>
+              </div>
+              <input
+                ref="resumeFileInput"
+                type="file"
+                accept=".docx,.pdf,.png,.jpg,.jpeg,.webp"
+                style="display: none"
+                @change="onResumeFileSelected"
+              />
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
+                :disabled="resumeExtracting || saving"
+                data-testid="personnel-resume-upload-btn"
+                @click="triggerResumeUpload"
+              >
+                <span v-if="resumeExtracting" class="spinner" />
+                <Icon v-else name="upload" :size="14" />
+                <span>{{ resumeExtracting ? '正在智能解析…' : '上传旧简历 / 证书自动填表' }}</span>
+              </button>
+            </div>
+
+            <div
+              v-if="resumeExtractSummary"
+              style="padding: 8px 10px; border-radius: 6px; background: rgba(21, 128, 61, 0.08); border: 1px solid rgba(21, 128, 61, 0.25); font-size: 12px"
+            >
+              <div style="font-weight: 600; color: #166534; margin-bottom: 2px">
+                ✓ 已解析《{{ resumeExtractSource }}》{{ resumeFilledLabels.length ? `· 回填 ${resumeFilledLabels.length} 项` : '' }}
+              </div>
+              <div style="color: #14532d">{{ resumeExtractSummary }}</div>
+              <div v-if="resumeFilledLabels.length" style="margin-top: 4px; display: flex; flex-wrap: wrap; gap: 4px">
+                <span v-for="lbl in resumeFilledLabels" :key="lbl" class="badge badge-success" style="font-size: 10.5px">
+                  {{ lbl }}
+                </span>
+              </div>
+              <div v-if="resumeProjectHints.length" style="margin-top: 6px; padding-top: 6px; border-top: 1px dashed rgba(21, 128, 61, 0.25)">
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-sm"
+                  style="font-size: 11.5px; padding: 0; height: auto; color: #166534"
+                  @click="showProjectHints = !showProjectHints"
+                >
+                  {{ showProjectHints ? '收起' : '展开' }}简历中附带的 {{ resumeProjectHints.length }} 条历史业绩线索（含发包人/概况，供核对合同库）
+                </button>
+                <div v-if="showProjectHints" class="stack-xs" style="margin-top: 6px">
+                  <div
+                    v-for="(ph, pIdx) in resumeProjectHints"
+                    :key="pIdx"
+                    style="padding: 5px 8px; background: #fff; border: 1px solid rgba(21, 128, 61, 0.18); border-radius: 4px; font-size: 11.5px"
+                  >
+                    <div style="font-weight: 600">{{ ph.project_name }} <span v-if="ph.period" class="subtle">（{{ ph.period }}）</span></div>
+                    <div v-if="ph.project_overview" class="subtle">概况：{{ ph.project_overview }}</div>
+                    <div v-if="ph.client_contact" style="color: #166534">发包人及电话：{{ ph.client_contact }}</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Personnel grouped 4-section editor -->
+          <template v-if="entity.category === 'personnel_social_security'">
+            <div v-for="sec in personnelSectionGroups" :key="sec.key" class="profile-section-card stack-sm">
+              <div>
+                <div class="profile-section-title" style="margin-bottom: 1px">{{ sec.title }}</div>
+                <div class="subtle" style="font-size: 11px">{{ sec.subtitle }}</div>
+              </div>
+              <div class="grid-2">
+                <div
+                  v-for="spec in sec.fields"
+                  :key="spec.key"
+                  class="field"
+                  :style="spec.span2 ? { gridColumn: '1 / -1' } : undefined"
+                >
+                  <div v-if="spec.kind === 'boolean'" style="margin-top: 6px">
+                    <Checkbox
+                      :checked="Boolean(facts[spec.key])"
+                      @update:checked="(v) => (facts[spec.key] = Boolean(v))"
+                    >
+                      {{ spec.label }}
+                    </Checkbox>
+                  </div>
+                  <template v-else>
+                    <label class="field-label" :for="`pkg-fact-${spec.key}`">{{ spec.label }}</label>
+                    <Select
+                      v-if="spec.kind === 'select'"
+                      :id="`pkg-fact-${spec.key}`"
+                      :value="facts[spec.key] == null ? '' : String(facts[spec.key])"
+                      style="width: 100%"
+                      @update:value="(v) => (facts[spec.key] = String(v ?? ''))"
+                    >
+                      <SelectOption v-for="opt in spec.options" :key="opt.value" :value="opt.value">{{ opt.label }}</SelectOption>
+                    </Select>
+                    <DatePicker
+                      v-else-if="spec.kind === 'date'"
+                      :id="`pkg-fact-${spec.key}`"
+                      :value="facts[spec.key] ? String(facts[spec.key]) : undefined"
+                      value-format="YYYY-MM-DD"
+                      placeholder="选择日期"
+                      style="width: 100%"
+                      @update:value="(v) => (facts[spec.key] = typeof v === 'string' ? v : '')"
+                    />
+                    <input
+                      v-else
+                      :id="`pkg-fact-${spec.key}`"
+                      v-model="facts[spec.key]"
+                      class="input"
+                      :type="spec.kind"
+                      :step="spec.kind === 'number' ? 'any' : undefined"
+                      :maxlength="spec.maxLength"
+                      :placeholder="spec.placeholder"
+                    />
+                  </template>
+                </div>
+              </div>
+            </div>
+          </template>
+
+          <!-- Standard single-section editor for non-personnel categories -->
+          <div v-else class="profile-section-card stack-sm">
             <div class="profile-section-title">{{ categoryLabel(entity.category) }} · 核心事实与齐备度</div>
             <div class="grid-2">
               <div
                 v-for="spec in (STRUCTURED_FACT_SCHEMAS[entity.category] || []).filter((s) => s.key !== 'page_role')"
                 :key="spec.key"
                 class="field"
+                :style="spec.span2 ? { gridColumn: '1 / -1' } : undefined"
               >
                 <div v-if="spec.kind === 'boolean'" style="margin-top: 22px">
                   <Checkbox
@@ -408,6 +622,15 @@ async function submit(forceVerified: boolean) {
                   >
                     <SelectOption v-for="opt in spec.options" :key="opt.value" :value="opt.value">{{ opt.label }}</SelectOption>
                   </Select>
+                  <DatePicker
+                    v-else-if="spec.kind === 'date'"
+                    :id="`pkg-fact-${spec.key}`"
+                    :value="facts[spec.key] ? String(facts[spec.key]) : undefined"
+                    value-format="YYYY-MM-DD"
+                    placeholder="选择日期"
+                    style="width: 100%"
+                    @update:value="(v) => (facts[spec.key] = typeof v === 'string' ? v : '')"
+                  />
                   <input
                     v-else
                     :id="`pkg-fact-${spec.key}`"
@@ -563,6 +786,14 @@ async function submit(forceVerified: boolean) {
                   </div>
                   <div class="subtle" style="font-size: 11.5px">
                     {{ rc.client_name || '业主待补' }} · {{ rc.sign_year ? `${rc.sign_year}年` : '年份待补' }} · {{ rc.amount_wan != null ? `${rc.amount_wan}万元` : '金额待补' }}
+                  </div>
+                  <div style="font-size: 11px; margin-top: 2px; display: flex; gap: 6px; flex-wrap: wrap; align-items: center">
+                    <span v-if="rc.client_contact_name || rc.client_contact_phone" style="color: #166534">
+                      发包人联系：{{ [rc.client_contact_name, rc.client_contact_phone].filter(Boolean).join(' ') }}
+                    </span>
+                    <span v-else class="subtle" style="color: #92400e">
+                      未维护发包人联系人/电话（去该业绩合同卡片补录后自动带入简历表）
+                    </span>
                   </div>
                 </div>
                 <div style="display: flex; gap: 4px; flex-shrink: 0; align-items: center">

@@ -68,21 +68,38 @@ CORE_PROFILE_KEYS = (
 STRUCTURED_FACT_LABELS = {
     "contract_code": "合同编号",
     "client_name": "业主/采购单位",
+    "client_contact_name": "发包人联系人",
+    "client_contact_phone": "发包人联系电话",
     "contract_amount_wan": "合同金额（万元）",
     "signed_year": "签订年份",
     "service_start_date": "实际服务起始",
     "service_end_date": "实际服务结束",
     "project_manager_name": "项目经理姓名",
     "service_scope": "服务范围/专业",
+    "project_overview": "工程概况说明",
     "has_contract_stamp": "含合同签章",
     "has_invoice": "含发票",
     "has_award_notice": "含中标通知书",
     "has_acceptance": "含验收报告",
     "person_name": "人员姓名",
+    "gender": "性别",
     "birth_month": "出生年月",
+    "phone": "联系电话",
+    "work_start_year": "参加工作年份",
+    "education": "学历",
+    "graduation_year": "毕业年份",
+    "graduation_school": "毕业学校",
+    "graduation_major": "所学专业",
     "role_title": "岗位/专业角色",
+    "title_level": "职称等级",
+    "title_major": "职称专业",
+    "title_cert_no": "职称证编号",
+    "registered_cert_name": "执业资格名称",
+    "registered_major": "注册/建造师专业",
+    "registered_cert_no": "注册执业证编号",
+    "safety_cert_no": "安管B/C证编号",
+    "cp_level": "阴保/专项等级",
     "certificate_name": "证书名称",
-    "registered_major": "注册专业",
     "certificate_level": "资质/职称等级",
     "certificate_no": "证书编号",
     "initial_issue_date": "首次发证日期",
@@ -132,8 +149,11 @@ _EMP_LABELS_ZH = {"active": "在职", "retired_rehire": "退休返聘", "resigne
 _DISP_LABELS_ZH = {"available": "可拟派", "assigned": "在建占用", "restricted": "暂不可派", "unknown": "未维护"}
 _SENSITIVE_FACT_KEYS = frozenset({
     "certificate_no", "registered_major", "certificate_level", "initial_issue_date",
+    "title_level", "title_major", "title_cert_no", "registered_cert_name", "registered_cert_no",
+    "safety_cert_no", "cp_level", "education", "graduation_year", "graduation_school", "graduation_major",
     "employment_status", "dispatch_status", "current_project", "available_after",
     "contract_amount_wan", "project_manager_name", "service_start_date", "service_end_date",
+    "client_contact_name", "client_contact_phone",
 })
 
 
@@ -192,7 +212,7 @@ def _clean_sub_items(raw_items: object) -> list[dict]:
 def _clean_structured_facts(raw: dict | None) -> dict[str, object]:
     if not raw:
         return {}
-    if not isinstance(raw, dict) or len(raw) > 32:
+    if not isinstance(raw, dict) or len(raw) > 48:
         raise ValueError("Invalid structured_facts payload.")
     cleaned: dict[str, object] = {}
     for key, value in raw.items():
@@ -944,6 +964,60 @@ class Library:
             self.db._actor(connection, actor_id)
             self._company(connection)
             self.db._audit(connection, "company.letter_template_extracted_from_docx", actor_id=actor_id)
+        return result
+
+    def extract_personnel_resume(
+        self,
+        actor_id,
+        incoming,
+        *,
+        person_name_hint: str = "",
+        user_hint: str = "",
+    ) -> dict[str, Any]:
+        from PIL import Image
+        from .archive_assistant_provider import ArchiveAssistantError
+        from .personnel_resume_extractor import extract_personnel_resume as _run_extract
+        from .uploads import LibraryProblem, detect_type
+
+        self.require_admin(actor_id)
+        suffix = Path(incoming.filename).suffix.lower()
+        file_kind: str | None = None
+        if suffix == ".webp":
+            try:
+                with Image.open(incoming.temporary) as im:
+                    im.verify()
+                file_kind = "image"
+            except Exception as exc:
+                raise ArchiveAssistantError(
+                    422,
+                    "resume_image_invalid",
+                    "无法读取该 WebP 图片，请确认文件未损坏后重试。",
+                ) from exc
+        else:
+            try:
+                detected = detect_type(incoming, frozenset({"docx", "pdf", "png", "jpeg"}))
+                file_kind = "image" if detected in ("png", "jpeg") else detected
+            except LibraryProblem as exc:
+                if exc.code in {"upload_unsupported_format", "upload_legacy_office"}:
+                    raise ArchiveAssistantError(
+                        422,
+                        "resume_unsupported_format",
+                        "支持上传 .docx（旧标书简历表）、.pdf 或 .png/.jpg/.webp 证书扫描件（旧版 .doc 请先另存为 .docx）。",
+                    ) from exc
+                raise
+
+        result = _run_extract(
+            self,
+            incoming.temporary,
+            filename=incoming.filename,
+            file_kind=file_kind,
+            person_name_hint=person_name_hint,
+            user_hint=user_hint,
+        )
+        with self.db._transaction() as connection:
+            self.db._actor(connection, actor_id)
+            self._company(connection)
+            self.db._audit(connection, "company.personnel_resume_extracted", actor_id=actor_id)
         return result
 
     @staticmethod

@@ -232,7 +232,12 @@ def _build_performance_card(group: dict, pages: list[dict], ocr_by_sha: dict) ->
 
     facts = _structured_facts(group, pages)
     owner = _registered_text(facts, "client_name", joined_desc, _OWNER_RE)
+    client_contact_name = _registered_text(facts, "client_contact_name", "", _OWNER_RE)
+    client_contact_phone = _registered_text(facts, "client_contact_phone", "", _OWNER_RE)
+    service_start_date = _registered_text(facts, "service_start_date", "", _OWNER_RE)
+    service_end_date = _registered_text(facts, "service_end_date", "", _OWNER_RE)
     scope = _registered_text(facts, "service_scope", joined_desc, _SCOPE_RE)
+    project_overview = _registered_text(facts, "project_overview", "", _SCOPE_RE)
     note = _registered_text(facts, "remarks", joined_desc, _NOTE_RE) or ""
     years = _YEAR_RE.findall(joined_desc) + [str(year) for year in _values(facts, "signed_year")
                                            if re.fullmatch(r"(?:19|20)\d{2}|2100", str(year))]
@@ -337,10 +342,15 @@ def _build_performance_card(group: dict, pages: list[dict], ocr_by_sha: dict) ->
         "title": _norm(group.get("title", "")),
         "category": group.get("category", "performance_contract"),
         "owner": owner,
+        "client_contact_name": client_contact_name,
+        "client_contact_phone": client_contact_phone,
         "sign_year": sign_year,
         "sign_date": sign_date,
+        "service_start_date": service_start_date,
+        "service_end_date": service_end_date,
         "amount_wan": amount_wan,
         "scope_summary": scope or _norm(group.get("title", "")),
+        "project_overview": project_overview,
         "note": note,
         "evidence_ids": list(group.get("evidence_ids", [])),
         "page_count": len(pages),
@@ -364,6 +374,17 @@ def _build_personnel_card(group: dict, pages: list[dict], ocr_by_sha: dict) -> d
     person_name = (_registered_text(facts, "person_name", joined_desc, _PERSON_RE)
                    or _norm(group.get("title", "")).split("·")[0].strip())
     role_hint = _registered_text(facts, "role_title", joined_desc, _ROLE_HINT_RE)
+    _NO_FALLBACK_RE = re.compile(r"(?!)")
+    resume_profile = {
+        key: _registered_text(facts, key, "", _NO_FALLBACK_RE)
+        for key in (
+            "gender", "birth_month", "phone", "work_start_year",
+            "education", "graduation_year", "graduation_school", "graduation_major",
+            "title_level", "title_major", "title_cert_no",
+            "registered_cert_name", "registered_major", "registered_cert_no",
+            "safety_cert_no", "certificate_no", "initial_issue_date", "social_security_period",
+        )
+    }
 
     certs = []
     for p in pages:
@@ -380,6 +401,7 @@ def _build_personnel_card(group: dict, pages: list[dict], ocr_by_sha: dict) -> d
     certs = list(dict.fromkeys([
         *(_norm(c) for c in certs if _norm(c)),
         *(_norm(name) for name in _values(facts, "certificate_name") if isinstance(name, str) and _norm(name)),
+        *([resume_profile["registered_cert_name"]] if resume_profile.get("registered_cert_name") else []),
     ]))
     levels = [
         *[f"职称等级:{value}" for value in _values(facts, "certificate_level") if isinstance(value, str)],
@@ -391,10 +413,20 @@ def _build_personnel_card(group: dict, pages: list[dict], ocr_by_sha: dict) -> d
     highest_title = None
     best_title_rank = 0
     for kw, rank in _TITLE_RANK.items():
-        if f"{kw}职称" in joined_all or f"{kw}工程师" in joined_all or f"职称等级：{kw}" in joined_all or f"职称等级:{kw}" in joined_all:
+        if (f"{kw}职称" in joined_all or f"{kw}工程师" in joined_all
+                or f"职称等级：{kw}" in joined_all or f"职称等级:{kw}" in joined_all):
             if rank > best_title_rank:
                 best_title_rank = rank
                 highest_title = "正高" if rank == 4 else ("高级" if rank == 3 else ("中级" if rank == 2 else "初级"))
+    if highest_title is None and resume_profile.get("title_level"):
+        tl = resume_profile["title_level"]
+        for kw, rank in _TITLE_RANK.items():
+            if kw in tl:
+                if rank > best_title_rank:
+                    best_title_rank = rank
+                    highest_title = "正高" if rank == 4 else ("高级" if rank == 3 else ("中级" if rank == 2 else "初级"))
+        if highest_title is None and "工程师" in tl and not any(k in tl for k in ("助理", "初级", "高级", "正高")):
+            highest_title = "中级"
 
     cp_level = None
     best_cp_rank = 0
@@ -427,6 +459,7 @@ def _build_personnel_card(group: dict, pages: list[dict], ocr_by_sha: dict) -> d
         "certificates": certs,
         "highest_title": highest_title,
         "cp_level": cp_level,
+        **{k: v for k, v in resume_profile.items() if v is not None},
         "has_labor_contract": has_labor,
         "has_recent_social_security": has_ss,
         "pm_performance_groups": [],
@@ -470,9 +503,14 @@ def _apply_verified_overlay(card: dict, overlay: dict) -> dict:
     """Merge a hash-bound human-verified card overlay onto an auto-indexed card."""
     merged = dict(card)
     for key in (
-        "owner", "sign_year", "sign_date", "amount_wan", "scope_summary", "note",
-        "pm_names", "known_gaps", "person_name", "certificates", "highest_title",
-        "cp_level", "has_labor_contract", "has_recent_social_security",
+        "owner", "client_contact_name", "client_contact_phone", "sign_year", "sign_date",
+        "service_start_date", "service_end_date", "amount_wan", "scope_summary", "project_overview", "note",
+        "pm_names", "known_gaps", "person_name", "gender", "birth_month", "phone", "work_start_year",
+        "education", "graduation_year", "graduation_school", "graduation_major",
+        "title_level", "title_major", "title_cert_no",
+        "registered_cert_name", "registered_major", "registered_cert_no",
+        "safety_cert_no", "certificate_no", "initial_issue_date", "social_security_period",
+        "certificates", "highest_title", "cp_level", "has_labor_contract", "has_recent_social_security",
         "pm_performance_groups", "level", "valid_until",
     ):
         if key in overlay:
@@ -774,11 +812,17 @@ class PackageIndex:
                     person["related_performances"].append({
                         "group_id": perf["group_id"],
                         "title": perf["title"],
+                        "owner": perf.get("owner"),
+                        "client_contact_name": perf.get("client_contact_name"),
+                        "client_contact_phone": perf.get("client_contact_phone"),
+                        "project_overview": perf.get("project_overview") or perf.get("scope_summary"),
                         "role_category": role["role_category"],
                         "role_name": role["role_name"],
                         "evidence_source": role["evidence_source"],
                         "binding_status": role["binding_status"],
                         "sign_year": perf.get("sign_year"),
+                        "service_start_date": perf.get("service_start_date"),
+                        "service_end_date": perf.get("service_end_date"),
                         "amount_wan": perf.get("amount_wan"),
                     })
         for person in self.personnel:
@@ -893,7 +937,10 @@ class PackageIndex:
     def _pers_searchable_text(card: dict) -> str:
         return " ".join(filter(None, [
             card.get("person_name"), card.get("title"),
-            card.get("historical_role_hint"), card.get("highest_title"), card.get("cp_level"),
+            card.get("historical_role_hint"), card.get("highest_title"), card.get("title_level"),
+            card.get("title_major"), card.get("registered_cert_name"), card.get("registered_major"),
+            card.get("cp_level"), card.get("education"), card.get("graduation_school"),
+            card.get("graduation_major"),
             " ".join(card.get("certificates") or []), card.get("current_project"),
         ]))
 

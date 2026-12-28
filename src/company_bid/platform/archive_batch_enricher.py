@@ -109,6 +109,7 @@ _ENRICH_INSTRUCTIONS = """你是中国工程与技术服务招投标公司的档
 6. 如果合同包含多个不同专业或清晰分项（如既含阴极保护又含管道外检测/交流排流/防腐施工/储罐场站等），请拆出 `sub_items`，每项只写实际实施的品名、规格型号、数量和工程内容（严禁写“不含某某服务”）。**严禁在 `sub_items`、`service_scope` 或 `source_quote` 中写入任何单价、分项合价或估算分项金额**；`sub_items[].amount_wan` 一律输出 `null`（分项报价已在内网独立加密保管）。单一简单合同可留空数组 `[]`。
 7. 若输入中附带了 `ledger_reference`（Excel台账参考），仅作核对参考；如原件扫描文本与台账不一致，以原件文本提取结果为准，并在 `evidence_notes` 简要说明差异。
 8. 若合同正文、关键人员表或竣工验收单中**明确印有**本方实施人员姓名及岗位（如项目经理/项目负责人、技术负责人/项目总工、安全/质量/检测/阴保工程师、主要项目组成员），请在 `personnel_roles` 列出每人姓名、标准岗位分类（`project_manager` / `technical_lead` / `specialist` / `participant`）、原文岗位名与所在页码；**严禁**把法定代表人、委托代理人、授权签约代表、商务业务员或甲方联系人写入 `personnel_roles` 或 `project_manager_name`。
+9. 若合同首页/签章页/验收单明确写有甲方/发包人联系人姓名或未脱敏联系电话，请写入 `client_contact_name` / `client_contact_phone`（严禁填 `[已脱敏]` 占位符）；并在 `project_overview` 用 1 句简明工程概况概括主要工程量或技术内容（不含任何分项单价）。
 """
 
 
@@ -145,6 +146,8 @@ class ContractEnrichmentOutput(BaseModel):
     contract_code: str | None = Field(default=None, max_length=80)
     project_title: str | None = Field(default=None, max_length=200)
     client_name: str | None = Field(default=None, max_length=200)
+    client_contact_name: str | None = Field(default=None, max_length=60)
+    client_contact_phone: str | None = Field(default=None, max_length=60)
     contract_amount_wan: float | None = Field(default=None, ge=0)
     amount_evidence_quote: str | None = Field(default=None, max_length=300)
     signed_date: str | None = Field(default=None, max_length=20)
@@ -153,6 +156,7 @@ class ContractEnrichmentOutput(BaseModel):
     service_end_date: str | None = Field(default=None, max_length=20)
     project_manager_name: str | None = Field(default=None, max_length=60)
     service_scope: str | None = Field(default=None, max_length=300)
+    project_overview: str | None = Field(default=None, max_length=200)
     has_contract_stamp: bool = False
     has_invoice: bool = False
     invoice_total_wan: float | None = Field(default=None, ge=0)
@@ -864,6 +868,21 @@ def verify_enrichment_against_text(
         scope = _clean_text(protected_pricing.sanitize_sub_item_summary(extracted.service_scope), 200)
         if scope:
             verified_facts["service_scope"] = scope
+
+    if extracted.project_overview:
+        ov = _clean_text(protected_pricing.sanitize_sub_item_summary(extracted.project_overview), 200)
+        if ov:
+            verified_facts["project_overview"] = ov
+
+    if extracted.client_contact_name:
+        ccn = _clean_text(extracted.client_contact_name, 60)
+        if ccn and "脱敏" not in ccn and verify_text_value(ccn, source_text):
+            verified_facts["client_contact_name"] = ccn
+
+    if extracted.client_contact_phone:
+        ccp = _clean_text(extracted.client_contact_phone, 60)
+        if ccp and "脱敏" not in ccp and "[" not in ccp and verify_text_value(ccp, source_text):
+            verified_facts["client_contact_phone"] = ccp
 
     # Evidence flags (only upgrade to True when supported)
     if extracted.has_contract_stamp:

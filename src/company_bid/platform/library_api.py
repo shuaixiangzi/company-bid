@@ -306,6 +306,25 @@ def install_library_routes(app: FastAPI, library: Library, current_user):
                 user_hint=str(values.get("user_hint") or ""),
             )
 
+    @router.post("/company/personnel-resume/extract")
+    async def extract_company_personnel_resume(request: Request, actor: dict = Depends(current_user)):
+        from .personnel_resume_extractor import MAX_RESUME_UPLOAD_BYTES
+
+        await run_in_threadpool(library.require_admin, actor["user_id"])
+        async with stream_upload(
+            request,
+            library.temporary_root,
+            fields=frozenset({"person_name_hint", "user_hint"}),
+            max_bytes=min(library.max_upload_bytes, MAX_RESUME_UPLOAD_BYTES),
+        ) as (incoming, values):
+            return await run_in_threadpool(
+                library.extract_personnel_resume,
+                actor["user_id"],
+                incoming,
+                person_name_hint=str(values.get("person_name_hint") or ""),
+                user_hint=str(values.get("user_hint") or ""),
+            )
+
     @router.get("/company/library/health")
     def company_library_health(actor: dict = Depends(current_user)):
         return library.library_health(actor["user_id"])

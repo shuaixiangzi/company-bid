@@ -761,10 +761,22 @@ def _merge_entity_rows(
         client_name or "",
         person_name or "",
         _norm(merged_facts.get("service_scope")),
+        _norm(merged_facts.get("project_overview")),
+        _norm(merged_facts.get("client_contact_name")),
         _norm(merged_facts.get("certificate_name")),
         _norm(merged_facts.get("certificate_level")),
         _norm(merged_facts.get("certificate_no")),
         _norm(merged_facts.get("major")),
+        _norm(merged_facts.get("registered_major")),
+        _norm(merged_facts.get("registered_cert_name")),
+        _norm(merged_facts.get("registered_cert_no")),
+        _norm(merged_facts.get("title_level")),
+        _norm(merged_facts.get("title_major")),
+        _norm(merged_facts.get("title_cert_no")),
+        _norm(merged_facts.get("safety_cert_no")),
+        _norm(merged_facts.get("education")),
+        _norm(merged_facts.get("graduation_school")),
+        _norm(merged_facts.get("graduation_major")),
         _norm(merged_facts.get("project_manager_name")),
         _norm(merged_facts.get("remarks")),
         " ".join(discipline_tags),
@@ -1527,7 +1539,7 @@ def _list_available_personnel_choices(connection) -> list[dict]:
             "dispatch_status": r["dispatch_status"] or "unknown",
             "highest_title": sf.get("title_level") or sf.get("certificate_level") or "",
             "cp_level": sf.get("cp_level") or "",
-            "major": sf.get("major") or sf.get("registered_major") or "",
+            "major": sf.get("major") or sf.get("registered_major") or sf.get("title_major") or sf.get("graduation_major") or "",
         })
     return out
 
@@ -1600,7 +1612,7 @@ def get_entity_personnel_roles(connection, entity_id: str) -> dict:
                       r.source_pages, r.source_quote,
                       e.title AS contract_title, e.contract_code, e.client_name,
                       e.sign_year, e.amount_wan, e.status AS contract_status,
-                      e.verification_status
+                      e.verification_status, e.structured_facts AS contract_facts
                  FROM contract_personnel_roles r
                  JOIN archive_entities e
                    ON e.entity_id = r.contract_entity_id
@@ -1611,13 +1623,18 @@ def get_entity_personnel_roles(connection, entity_id: str) -> dict:
                 ORDER BY e.sign_year DESC NULLS LAST, e.amount_wan DESC NULLS LAST, r.role_id ASC""",
             (entity_id, pname),
         ).fetchall()
-        related = [
-            {
+        related = []
+        for r in rows:
+            cf = r.get("contract_facts") if isinstance(r.get("contract_facts"), dict) else {}
+            related.append({
                 "role_id": r["role_id"],
                 "contract_entity_id": r["contract_entity_id"],
                 "contract_title": r["contract_title"],
                 "contract_code": r["contract_code"],
                 "client_name": r["client_name"],
+                "client_contact_name": cf.get("client_contact_name") or None,
+                "client_contact_phone": cf.get("client_contact_phone") or None,
+                "project_overview": cf.get("project_overview") or None,
                 "sign_year": r["sign_year"],
                 "amount_wan": float(r["amount_wan"]) if r.get("amount_wan") is not None else None,
                 "contract_status": r["contract_status"],
@@ -1628,9 +1645,7 @@ def get_entity_personnel_roles(connection, entity_id: str) -> dict:
                 "evidence_source": r.get("evidence_source") or "document_attested",
                 "source_pages": [int(p) for p in (r.get("source_pages") or ())],
                 "source_quote": r.get("source_quote"),
-            }
-            for r in rows
-        ]
+            })
         return {
             "entity": dict(ent),
             "roles": [],

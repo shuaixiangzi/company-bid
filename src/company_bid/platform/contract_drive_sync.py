@@ -92,11 +92,14 @@ _LEDGER_HEADER_ALIASES = {
     "short_code": ("简码", "短号", "简称编号", "内部编号", "旧编号"),
     "title": ("项目名称", "合同名称", "工程名称", "项目简称", "标的"),
     "client_name": ("甲方/业主", "业主/采购单位", "采购单位", "甲方", "业主", "客户名称", "发包人", "委托单位"),
+    "client_contact_name": ("发包人联系人", "业主联系人", "甲方联系人", "客户联系人", "联系人"),
+    "client_contact_phone": ("发包人联系电话", "发包人电话", "业主联系电话", "业主电话", "甲方电话", "甲方联系电话", "联系电话"),
     "amount": ("合同金额(万元)", "合同金额（万元）", "金额(万元)", "金额（万元）", "合同金额(元)", "合同金额（元）", "含税金额", "合同金额", "合同总价", "金额"),
     "sign_date": ("签订日期", "签约日期", "签订时间", "合同日期", "签署日期"),
     "sign_year": ("签订年份", "年份", "年度"),
     "project_manager_name": ("项目经理", "项目负责人", "项目总负责"),
     "service_scope": ("专业范围", "服务范围", "工程内容", "工作内容", "业务类型", "专业"),
+    "project_overview": ("工程概况", "工程概况说明", "项目概况", "主要工程量"),
 }
 
 
@@ -228,11 +231,14 @@ class LedgerRecord:
     short_code: str = ""
     title: str = ""
     client_name: str = ""
+    client_contact_name: str = ""
+    client_contact_phone: str = ""
     amount_wan: float | None = None
     sign_year: int | None = None
     sign_date: str | None = None
     project_manager_name: str = ""
     service_scope: str = ""
+    project_overview: str = ""
     row_no: int = 0
 
 
@@ -319,11 +325,19 @@ def _match_header_field(header_cell: str) -> str | None:
     clean = re.sub(r"\s+", "", _norm(header_cell))
     if not clean:
         return None
+    # Pass 1: exact alias match wins regardless of dictionary order
+    for field_name, aliases in _LEDGER_HEADER_ALIASES.items():
+        if clean in aliases:
+            return field_name
+    # Pass 2: longest substring alias wins (so "发包人联系电话" beats "发包人")
+    best_field: str | None = None
+    best_len = 0
     for field_name, aliases in _LEDGER_HEADER_ALIASES.items():
         for alias in aliases:
-            if clean == alias or alias in clean:
-                return field_name
-    return None
+            if alias in clean and len(alias) > best_len:
+                best_field = field_name
+                best_len = len(alias)
+    return best_field
 
 
 def load_contract_ledger(ledger_path: Path) -> tuple[dict[str, LedgerRecord], list[LedgerRecord], dict]:
@@ -393,11 +407,14 @@ def load_contract_ledger(ledger_path: Path) -> tuple[dict[str, LedgerRecord], li
             short_code=short_code,
             title=_cell(row, "title"),
             client_name=_cell(row, "client_name"),
+            client_contact_name=_cell(row, "client_contact_name"),
+            client_contact_phone=_cell(row, "client_contact_phone"),
             amount_wan=amt_wan,
             sign_year=year,
             sign_date=sign_iso,
             project_manager_name=_cell(row, "project_manager_name"),
             service_scope=_cell(row, "service_scope"),
+            project_overview=_cell(row, "project_overview"),
             row_no=r_no,
         )
         records.append(rec)
@@ -438,11 +455,14 @@ class TriagedContract:
     sign_year: int | None
     tier: str  # "hot" | "cold"
     client_name: str | None = None
+    client_contact_name: str | None = None
+    client_contact_phone: str | None = None
     amount_wan: float | None = None
     amount_source: str = ""
     sign_date: str | None = None
     project_manager_name: str | None = None
     service_scope: str | None = None
+    project_overview: str | None = None
     ledger_matched: bool = False
     selected_files: list[SelectedContractFile] = field(default_factory=list)
     skipped_clutter: list[str] = field(default_factory=list)
@@ -781,11 +801,14 @@ def triage_contract_folder(
         sign_year=eff_year,
         tier=tier,
         client_name=(ledger_rec.client_name or None) if ledger_rec else None,
+        client_contact_name=(ledger_rec.client_contact_name or None) if ledger_rec else None,
+        client_contact_phone=(ledger_rec.client_contact_phone or None) if ledger_rec else None,
         amount_wan=amount_wan,
         amount_source=amount_source,
         sign_date=(ledger_rec.sign_date if ledger_rec else None),
         project_manager_name=(ledger_rec.project_manager_name or None) if ledger_rec else None,
         service_scope=(ledger_rec.service_scope or None) if ledger_rec else None,
+        project_overview=(ledger_rec.project_overview or None) if ledger_rec else None,
         ledger_matched=ledger_rec is not None,
         selected_files=selected,
         skipped_clutter=skipped_clutter,
@@ -1132,6 +1155,10 @@ def apply_contract_drive_sync(
                         pkg_facts["contract_code"] = tc.contract_code
                     if tc.client_name:
                         pkg_facts["client_name"] = tc.client_name
+                    if tc.client_contact_name:
+                        pkg_facts["client_contact_name"] = tc.client_contact_name
+                    if tc.client_contact_phone:
+                        pkg_facts["client_contact_phone"] = tc.client_contact_phone
                     if tc.amount_wan is not None:
                         pkg_facts["contract_amount_wan"] = tc.amount_wan
                     if tc.sign_year is not None:
@@ -1140,6 +1167,8 @@ def apply_contract_drive_sync(
                         pkg_facts["project_manager_name"] = tc.project_manager_name
                     if tc.service_scope:
                         pkg_facts["service_scope"] = tc.service_scope[:200]
+                    if tc.project_overview:
+                        pkg_facts["project_overview"] = tc.project_overview[:200]
                     if tc.has_invoice:
                         pkg_facts["has_invoice"] = True
                     if tc.has_acceptance:

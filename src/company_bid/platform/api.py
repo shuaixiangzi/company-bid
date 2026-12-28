@@ -48,7 +48,7 @@ CommandKey = Annotated[
 _MAX_REQUEST_SIZE = 16 * 1024
 _MAX_FIXTURE_SIZE = 1024 * 1024
 _UPLOAD_PATH = re.compile(
-    r"/(?:projects/[^/]+/(?:inputs|final-audits)|company/(?:materials(?:/[^/]+/versions)?|writing-habits/extract-from-docx|letter-templates/extract-from-docx|personnel-groups/[^/]+/social-security)|standalone-audits/cases(?:/[^/]+/versions)?|tender-unpack|delivery-tools/(?:dual-compare|wps-deliver|compress))$"
+    r"/(?:projects/[^/]+/(?:inputs|final-audits)|company/(?:materials(?:/[^/]+/versions)?|writing-habits/extract-from-docx|letter-templates/extract-from-docx|personnel-resume/extract|personnel-groups/[^/]+/social-security)|standalone-audits/cases(?:/[^/]+/versions)?|tender-unpack|delivery-tools/(?:dual-compare|wps-deliver|compress))$"
 )
 _DELIVERY_NAMES = {
     "bid_docx": "投标文件.docx",

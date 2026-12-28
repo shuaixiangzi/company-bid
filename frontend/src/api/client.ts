@@ -22,6 +22,7 @@ import type {
   PackageCardUpdatePayload,
   PdfPageRoleUpdateResponse,
   PersonnelComplianceAlertsResponse,
+  PersonnelResumeExtractResponse,
   ArchiveIntakeAnalysis,
   ArchiveIntakeGroupInput,
   ArchiveIntakeReceipt,
@@ -519,6 +520,23 @@ export const api = {
     }
     form.append('file', file, file.name);
     return request<LetterTemplateExtractResponse>('/company/letter-templates/extract-from-docx', {
+      method: 'POST',
+      body: form,
+    });
+  },
+  extractPersonnelResume(
+    file: File,
+    opts?: { person_name_hint?: string; user_hint?: string },
+  ): Promise<PersonnelResumeExtractResponse> {
+    const form = new FormData();
+    if (opts?.person_name_hint?.trim()) {
+      form.append('person_name_hint', opts.person_name_hint.trim());
+    }
+    if (opts?.user_hint?.trim()) {
+      form.append('user_hint', opts.user_hint.trim());
+    }
+    form.append('file', file, file.name);
+    return request<PersonnelResumeExtractResponse>('/company/personnel-resume/extract', {
       method: 'POST',
       body: form,
     });
