@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue';
-import { Switch } from 'ant-design-vue';
+import { Checkbox, Input, Select, SelectOption, Slider, Switch, Textarea } from 'ant-design-vue';
 import { api, ApiError } from '@/api/client';
 import type {
   WritingHabitExtractResponse,
@@ -746,34 +746,34 @@ onMounted(loadHabits);
             <div class="grid-2">
               <div class="field">
                 <label class="field-label">习惯名称 *</label>
-                <input v-model="form.title" class="input" type="text" :disabled="!isSuperadmin" placeholder="如：人员证照跨页表头卡" />
+                <Input v-model:value="form.title" :disabled="!isSuperadmin" placeholder="如：人员证照跨页表头卡" />
               </div>
               <div class="field">
                 <label class="field-label">适用章节</label>
-                <select v-model="form.chapter_scope" class="input" :disabled="!isSuperadmin">
-                  <option v-for="sc in scopeSelectOptions" :key="sc" :value="sc">{{ sc }}</option>
-                </select>
+                <Select v-model:value="form.chapter_scope" style="width: 100%" :disabled="!isSuperadmin">
+                  <SelectOption v-for="sc in scopeSelectOptions" :key="sc" :value="sc">{{ sc }}</SelectOption>
+                </Select>
               </div>
             </div>
 
             <div class="grid-2">
               <div class="field">
                 <label class="field-label">版式类型</label>
-                <select v-model="form.kind" class="input" :disabled="!isSuperadmin">
-                  <option v-for="opt in STYLE_TEMPLATE_OPTIONS" :key="opt.value" :value="opt.value">
+                <Select v-model:value="form.kind" style="width: 100%" :disabled="!isSuperadmin">
+                  <SelectOption v-for="opt in STYLE_TEMPLATE_OPTIONS" :key="opt.value" :value="opt.value">
                     {{ opt.label }}
-                  </option>
-                </select>
+                  </SelectOption>
+                </Select>
               </div>
               <div class="field">
                 <label class="field-label">适用标类（顿号分隔）</label>
-                <input v-model="form.bid_types_text" class="input" type="text" :disabled="!isSuperadmin" placeholder="通用 / 施工工程、技术服务" />
+                <Input v-model:value="form.bid_types_text" :disabled="!isSuperadmin" placeholder="通用 / 施工工程、技术服务" />
               </div>
             </div>
 
             <div class="field">
               <label class="field-label">什么时候使用（一句话概括）*</label>
-              <input v-model="form.trigger_hint" class="input" type="text" :disabled="!isSuperadmin" placeholder="例如：附拟派人员证书和社保时，每人用跨页表头卡归集原件" />
+              <Input v-model:value="form.trigger_hint" :disabled="!isSuperadmin" placeholder="例如：附拟派人员证书和社保时，每人用跨页表头卡归集原件" />
             </div>
 
             <!-- Dynamic Visual Controls by kind -->
@@ -793,9 +793,9 @@ onMounted(loadHabits);
                 </div>
                 <div class="stack-xs">
                   <div v-for="(col, idx) in form.cardColumns" :key="idx" class="inline-edit-row">
-                    <input v-model="col.label" class="input input-sm" :disabled="!isSuperadmin" placeholder="表头列名（如 姓名）" />
-                    <input v-model="col.sample" class="input input-sm" :disabled="!isSuperadmin" placeholder="预览示例值（如 王力志）" />
-                    <input v-model="col.field_hint" class="input input-sm" :disabled="!isSuperadmin" placeholder="AI填写说明" />
+                    <Input v-model:value="col.label" size="small" :disabled="!isSuperadmin" placeholder="表头列名（如 姓名）" />
+                    <Input v-model:value="col.sample" size="small" :disabled="!isSuperadmin" placeholder="预览示例值（如 王力志）" />
+                    <Input v-model:value="col.field_hint" size="small" :disabled="!isSuperadmin" placeholder="AI填写说明" />
                     <button
                       v-if="isSuperadmin && form.cardColumns.length > 1"
                       type="button"
@@ -808,10 +808,11 @@ onMounted(loadHabits);
                   </div>
                 </div>
 
-                <label class="studio-check-row" style="margin-top: 8px">
-                  <input v-model="form.repeatHeader" type="checkbox" :disabled="!isSuperadmin" />
-                  <span><strong>跨页自动重复表头</strong>（扫描件超过 1 页时，后续每页顶部自动带上「{{ form.cardColumns.map(c => c.label).filter(Boolean).join(' | ') }}」表头）</span>
-                </label>
+                <div class="studio-check-row" style="margin-top: 8px">
+                  <Checkbox v-model:checked="form.repeatHeader" :disabled="!isSuperadmin">
+                    <strong>跨页自动重复表头</strong>（扫描件超过 1 页时，后续每页顶部自动带上「{{ form.cardColumns.map(c => c.label).filter(Boolean).join(' | ') }}」表头）
+                  </Checkbox>
+                </div>
 
                 <div class="studio-box-head" style="margin-top: 10px">
                   <strong>人员岗位排布顺序</strong>
@@ -827,7 +828,7 @@ onMounted(loadHabits);
                 <div class="stack-xs">
                   <div v-for="(_, idx) in form.roleOrder" :key="idx" class="inline-order-row">
                     <span class="order-idx">{{ idx + 1 }}</span>
-                    <input v-model="form.roleOrder[idx]" class="input input-sm" :disabled="!isSuperadmin" />
+                    <Input v-model:value="form.roleOrder[idx]" size="small" :disabled="!isSuperadmin" />
                     <template v-if="isSuperadmin">
                       <button type="button" class="btn btn-ghost btn-sm" :disabled="idx === 0" @click="moveArrayItem(form.roleOrder, idx, -1)">↑</button>
                       <button type="button" class="btn btn-ghost btn-sm" :disabled="idx === form.roleOrder.length - 1" @click="moveArrayItem(form.roleOrder, idx, 1)">↓</button>
@@ -840,7 +841,7 @@ onMounted(loadHabits);
 
                 <div class="field" style="margin-top: 8px">
                   <label class="field-label">缺页时的红字待办提示（可选）</label>
-                  <input v-model="form.missingPlaceholder" class="input input-sm" :disabled="!isSuperadmin" placeholder="如：【待办-P1：补齐该人员近三个月社保证明】" />
+                  <Input v-model:value="form.missingPlaceholder" size="small" :disabled="!isSuperadmin" placeholder="如：【待办-P1：补齐该人员近三个月社保证明】" />
                 </div>
               </template>
 
@@ -856,22 +857,21 @@ onMounted(loadHabits);
                 <div class="grid-2">
                   <div class="field">
                     <label class="field-label">并排列数</label>
-                    <select v-model.number="form.gridCols" class="input input-sm" :disabled="!isSuperadmin">
-                      <option :value="2">2 列左右并排（推荐，紧凑占 1 页）</option>
-                      <option :value="1">1 列上下单排</option>
-                      <option :value="3">3 列并排</option>
-                    </select>
+                    <Select v-model:value="form.gridCols" size="small" style="width: 100%" :disabled="!isSuperadmin">
+                      <SelectOption :value="2">2 列左右并排（推荐，紧凑占 1 页）</SelectOption>
+                      <SelectOption :value="1">1 列上下单排</SelectOption>
+                      <SelectOption :value="3">3 列并排</SelectOption>
+                    </Select>
                   </div>
                   <div class="field">
                     <label class="field-label">空白粘贴框保底高度：<strong>{{ Number(form.gridHeightCm).toFixed(1) }} cm</strong></label>
-                    <input
-                      v-model.number="form.gridHeightCm"
-                      type="range"
-                      min="2.5"
-                      max="6.0"
-                      step="0.2"
+                    <Slider
+                      v-model:value="form.gridHeightCm"
+                      :min="2.5"
+                      :max="6.0"
+                      :step="0.2"
                       :disabled="!isSuperadmin"
-                      style="width: 100%; margin-top: 6px"
+                      style="margin: 6px 4px 2px"
                     />
                   </div>
                 </div>
@@ -889,8 +889,8 @@ onMounted(loadHabits);
                 </div>
                 <div class="stack-xs">
                   <div v-for="(cell, idx) in form.gridCells" :key="idx" class="inline-grid-cell-row">
-                    <input v-model="cell.label" class="input input-sm" :disabled="!isSuperadmin" placeholder="格顶标题" />
-                    <input v-model="cell.placeholder" class="input input-sm" :disabled="!isSuperadmin" placeholder="缺扫描件时的红字待办提示" />
+                    <Input v-model:value="cell.label" size="small" :disabled="!isSuperadmin" placeholder="格顶标题" />
+                    <Input v-model:value="cell.placeholder" size="small" :disabled="!isSuperadmin" placeholder="缺扫描件时的红字待办提示" />
                     <button
                       v-if="isSuperadmin && form.gridCells.length > 1"
                       type="button"
@@ -907,12 +907,13 @@ onMounted(loadHabits);
               <template v-else-if="form.kind === 'ordered_sections'">
                 <div class="field">
                   <label class="field-label">章节前置声明/承诺小节（可选，留空则不加）</label>
-                  <input v-model="form.leadSection" class="input input-sm" :disabled="!isSuperadmin" placeholder="如：信用承诺函 / 财务状况声明" />
+                  <Input v-model:value="form.leadSection" size="small" :disabled="!isSuperadmin" placeholder="如：信用承诺函 / 财务状况声明" />
                 </div>
-                <label class="studio-check-row" style="margin: 6px 0 8px">
-                  <input v-model="form.oneHeadingPerItem" type="checkbox" :disabled="!isSuperadmin" />
-                  <span>每项独立设子标题（自动进入目录，便于评审索引精准跳转）</span>
-                </label>
+                <div class="studio-check-row" style="margin: 6px 0 8px">
+                  <Checkbox v-model:checked="form.oneHeadingPerItem" :disabled="!isSuperadmin">
+                    每项独立设子标题（自动进入目录，便于评审索引精准跳转）
+                  </Checkbox>
+                </div>
                 <div class="studio-box-head">
                   <strong>子节展示顺序（可上下调序）</strong>
                   <button
@@ -927,8 +928,8 @@ onMounted(loadHabits);
                 <div class="stack-xs">
                   <div v-for="(it, idx) in form.sectionItems" :key="idx" class="inline-order-row">
                     <span class="order-idx">{{ idx + 1 }}</span>
-                    <input v-model="it.title" class="input input-sm" :disabled="!isSuperadmin" placeholder="子标题名称" />
-                    <input v-model="it.note" class="input input-sm" :disabled="!isSuperadmin" placeholder="简短说明（可选）" />
+                    <Input v-model:value="it.title" size="small" :disabled="!isSuperadmin" placeholder="子标题名称" />
+                    <Input v-model:value="it.note" size="small" :disabled="!isSuperadmin" placeholder="简短说明（可选）" />
                     <template v-if="isSuperadmin">
                       <button type="button" class="btn btn-ghost btn-sm" :disabled="idx === 0" @click="moveArrayItem(form.sectionItems, idx, -1)">↑</button>
                       <button type="button" class="btn btn-ghost btn-sm" :disabled="idx === form.sectionItems.length - 1" @click="moveArrayItem(form.sectionItems, idx, 1)">↓</button>
@@ -944,40 +945,44 @@ onMounted(loadHabits);
               <template v-else-if="form.kind === 'paired_layout'">
                 <div class="field">
                   <label class="field-label">成套场景</label>
-                  <select v-model="form.pairedVariant" class="input input-sm" :disabled="!isSuperadmin">
-                    <option value="performance_showcase">业绩总表 + 逐项成套排布</option>
-                    <option value="resume_and_card">个人简历表 + 证照卡紧邻成套</option>
-                  </select>
+                  <Select v-model:value="form.pairedVariant" size="small" style="width: 100%" :disabled="!isSuperadmin">
+                    <SelectOption value="performance_showcase">业绩总表 + 逐项成套排布</SelectOption>
+                    <SelectOption value="resume_and_card">个人简历表 + 证照卡紧邻成套</SelectOption>
+                  </Select>
                 </div>
                 <template v-if="form.pairedVariant === 'performance_showcase'">
                   <div class="grid-2" style="margin-top: 6px">
                     <div class="field">
                       <label class="field-label">分节编号前缀</label>
-                      <input v-model="form.itemPrefix" class="input input-sm" :disabled="!isSuperadmin" placeholder="业绩" />
+                      <Input v-model:value="form.itemPrefix" size="small" :disabled="!isSuperadmin" placeholder="业绩" />
                     </div>
                     <div class="field">
                       <label class="field-label">汇总表默认列（招标无原表时）</label>
-                      <input v-model="form.summaryColumnsText" class="input input-sm" :disabled="!isSuperadmin" />
+                      <Input v-model:value="form.summaryColumnsText" size="small" :disabled="!isSuperadmin" />
                     </div>
                   </div>
-                  <label class="studio-check-row" style="margin-top: 6px">
-                    <input v-model="form.pairDetailAndProof" type="checkbox" :disabled="!isSuperadmin" />
-                    <span>单项目情况表与该项目合同/验收原件紧邻成套，不拆成两堆</span>
-                  </label>
-                  <label class="studio-check-row">
-                    <input v-model="form.separateBuckets" type="checkbox" :disabled="!isSuperadmin" />
-                    <span>资格业绩、商务评分业绩与项目经理业绩分区展示</span>
-                  </label>
+                  <div class="studio-check-row" style="margin-top: 6px">
+                    <Checkbox v-model:checked="form.pairDetailAndProof" :disabled="!isSuperadmin">
+                      单项目情况表与该项目合同/验收原件紧邻成套，不拆成两堆
+                    </Checkbox>
+                  </div>
+                  <div class="studio-check-row">
+                    <Checkbox v-model:checked="form.separateBuckets" :disabled="!isSuperadmin">
+                      资格业绩、商务评分业绩与项目经理业绩分区展示
+                    </Checkbox>
+                  </div>
                 </template>
                 <template v-else>
-                  <label class="studio-check-row" style="margin-top: 6px">
-                    <input v-model="form.pairDetailAndProof" type="checkbox" :disabled="!isSuperadmin" />
-                    <span>每人简历表正下方紧跟该人的跨页表头证照卡</span>
-                  </label>
-                  <label class="studio-check-row">
-                    <input v-model="form.prefillKnownFacts" type="checkbox" :disabled="!isSuperadmin" />
-                    <span>自动填实库内已核清的姓名、职称、建造师与安考证号（不整表留白）</span>
-                  </label>
+                  <div class="studio-check-row" style="margin-top: 6px">
+                    <Checkbox v-model:checked="form.pairDetailAndProof" :disabled="!isSuperadmin">
+                      每人简历表正下方紧跟该人的跨页表头证照卡
+                    </Checkbox>
+                  </div>
+                  <div class="studio-check-row">
+                    <Checkbox v-model:checked="form.prefillKnownFacts" :disabled="!isSuperadmin">
+                      自动填实库内已核清的姓名、职称、建造师与安考证号（不整表留白）
+                    </Checkbox>
+                  </div>
                 </template>
               </template>
 
@@ -985,23 +990,23 @@ onMounted(loadHabits);
               <template v-else-if="form.kind === 'index_links'">
                 <div class="field">
                   <label class="field-label">跳转精准度</label>
-                  <select v-model="form.linkGranularity" class="input input-sm" :disabled="!isSuperadmin">
-                    <option value="subsection">精准跳转到具体证照/人员三级子节（推荐）</option>
-                    <option value="chapter">跳转到对应一级/二级大章首页</option>
-                  </select>
+                  <Select v-model:value="form.linkGranularity" size="small" style="width: 100%" :disabled="!isSuperadmin">
+                    <SelectOption value="subsection">精准跳转到具体证照/人员三级子节（推荐）</SelectOption>
+                    <SelectOption value="chapter">跳转到对应一级/二级大章首页</SelectOption>
+                  </Select>
                 </div>
-                <label class="studio-check-row" style="margin-top: 6px">
-                  <input v-model="form.keepDeviationTodo" type="checkbox" :disabled="!isSuperadmin" />
-                  <span>偏离情况栏保留经办复核待办，禁止 AI 未经确认擅自填“无偏离”</span>
-                </label>
+                <div class="studio-check-row" style="margin-top: 6px">
+                  <Checkbox v-model:checked="form.keepDeviationTodo" :disabled="!isSuperadmin">
+                    偏离情况栏保留经办复核待办，禁止 AI 未经确认擅自填“无偏离”
+                  </Checkbox>
+                </div>
               </template>
 
               <!-- F. Shared extra human notes / custom rule body -->
               <div class="field" style="margin-top: 8px">
                 <label class="field-label">{{ form.kind === 'custom_rule' ? '期望的排版或编写要求（用大白话写清即可）*' : '补充细节说明（可选）' }}</label>
-                <textarea
-                  v-model="form.extraNotes"
-                  class="input"
+                <Textarea
+                  v-model:value="form.extraNotes"
                   :rows="form.kind === 'custom_rule' ? 5 : 2"
                   :disabled="!isSuperadmin"
                   placeholder="直接用平时带同事做标书的大白话写清楚要求即可"
@@ -1011,10 +1016,9 @@ onMounted(loadHabits);
 
             <div class="field">
               <label class="field-label">与招标文件冲突时的退让条件（始终以招标文件为第一导向）</label>
-              <textarea
-                v-model="form.when_to_skip"
-                class="input"
-                rows="2"
+              <Textarea
+                v-model:value="form.when_to_skip"
+                :rows="2"
                 :disabled="!isSuperadmin"
                 placeholder="例如：若招标文件已提供自带原表或规定了不同摆放方式，优先按招标文件执行，跳过本习惯。"
               />
@@ -1122,10 +1126,8 @@ onMounted(loadHabits);
 
           <div class="field">
             <label class="field-label">补充关注点（可选，不填则由 AI 自动识别全片段）</label>
-            <input
-              v-model="importHint"
-              class="input"
-              type="text"
+            <Input
+              v-model:value="importHint"
               :disabled="importing"
               placeholder="例如：只提取里面的身份证双列粘贴框；或：这是我们施工类项目业绩表的标准样式"
             />

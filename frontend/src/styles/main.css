@@ -2120,9 +2120,12 @@ textarea {
   }
 }
 
-/* Ensure Ant Design Vue popups (Select / DatePicker) always stack above custom modal-backdrops (1020..1120) */
+/* Ensure Ant Design Vue popups (Select / DatePicker / Dropdown / Popover) always stack above custom modal-backdrops (1020..1120) */
 .ant-select-dropdown,
-.ant-picker-dropdown {
+.ant-picker-dropdown,
+.ant-dropdown,
+.ant-popover,
+.ant-tooltip {
   z-index: 1250;
 }
 
@@ -2130,4 +2133,98 @@ textarea {
 .ant-radio-wrapper {
   font-size: 13px;
   color: var(--ink-secondary);
+}
+
+/* Plan B Company Archive & Unified Ant Design W1 Control Styles */
+.chip.is-empty {
+  opacity: 0.56;
+  border-style: dashed;
+}
+
+.chip.is-empty:hover {
+  opacity: 0.92;
+}
+
+.archive-unified-batch-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 18px;
+  background: var(--brand-soft);
+  border-bottom: 1px solid var(--brand-border);
+}
+
+.archive-adv-filters {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+}
+
+.file-picker-trigger {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 12px;
+  border: 1.5px dashed var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+  font-size: 13px;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+
+.file-picker-trigger:hover,
+.file-picker-trigger.dragging {
+  border-color: var(--brand);
+  background: var(--brand-soft);
+  color: var(--brand-ink);
+}
+
+.file-picker-trigger .file-picker-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+  color: var(--ink-primary);
+}
+
+.w1-collapse {
+  border-radius: var(--radius-md) !important;
+  border-color: var(--border-hairline) !important;
+  background: var(--bg-subtle) !important;
+  overflow: hidden;
+}
+
+.w1-collapse .ant-collapse-header {
+  font-size: 13px !important;
+  font-weight: 600 !important;
+  color: var(--ink-secondary) !important;
+  padding: 10px 14px !important;
+}
+
+.w1-collapse .ant-collapse-content-box {
+  padding: 12px 14px !important;
+}
+
+.ant-input.input-warn,
+.ant-input-affix-wrapper.input-warn,
+.ant-input-number.input-warn {
+  border-color: #d97706 !important;
+  background: #fffbeb !important;
+}
+
+.ant-input-number.input-warn .ant-input-number-input {
+  background: transparent !important;
 }

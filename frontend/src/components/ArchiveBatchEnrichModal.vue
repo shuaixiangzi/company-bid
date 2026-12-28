@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
-import { Checkbox, Select, SelectOption } from 'ant-design-vue';
+import { Checkbox, InputNumber, Select, SelectOption } from 'ant-design-vue';
 import { api, ApiError } from '@/api/client';
 import type { BatchEnrichEstimateResponse, BatchEnrichJobStatus, BatchEnrichOcrEngine } from '@/api/types';
 import Icon from '@/components/Icon.vue';
@@ -333,11 +333,11 @@ watch(
             <div v-if="!isPresetTargets" style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap">
               <div style="display: flex; align-items: center; gap: 6px">
                 <label class="field-label" style="margin: 0">热区起始年份：</label>
-                <input v-model.number="hotSinceYear" class="input mono" type="number" min="2000" max="2035" style="width: 88px" />
+                <InputNumber v-model:value="hotSinceYear" :min="2000" :max="2035" :precision="0" style="width: 94px" />
               </div>
               <div style="display: flex; align-items: center; gap: 6px">
                 <label class="field-label" style="margin: 0">本批上限：</label>
-                <input v-model.number="limitCount" class="input mono" type="number" min="1" max="500" style="width: 78px" />
+                <InputNumber v-model:value="limitCount" :min="1" :max="500" :precision="0" style="width: 84px" />
                 <button type="button" class="chip" :class="{ active: limitCount === 10 }" @click="limitCount = 10; handleEstimate()">10份试点</button>
                 <button type="button" class="chip" :class="{ active: limitCount === 50 }" @click="limitCount = 50; handleEstimate()">50份</button>
                 <button type="button" class="chip" :class="{ active: limitCount === 200 }" @click="limitCount = 200; handleEstimate()">200份</button>
@@ -675,12 +675,12 @@ watch(
 .enrich-progress-track {
   height: 8px;
   border-radius: 99px;
-  background: var(--border-hairline, #e5e7eb);
+  background: var(--border-hairline);
   overflow: hidden;
 }
 .enrich-progress-fill {
   height: 100%;
-  background: var(--brand, #2563eb);
+  background: var(--brand);
   transition: width 0.3s ease;
 }
 @media (max-width: 780px) {

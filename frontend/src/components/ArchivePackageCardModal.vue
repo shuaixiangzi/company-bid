@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue';
-import { Checkbox, DatePicker, Select, SelectOption } from 'ant-design-vue';
+import { Checkbox, DatePicker, Input, InputNumber, Select, SelectOption, TabPane, Tabs } from 'ant-design-vue';
 import { api, ApiError } from '@/api/client';
 import type {
   ArchiveEntitySummary,
@@ -15,6 +15,9 @@ import type {
   StructuredFactValue,
 } from '@/api/types';
 import Icon from '@/components/Icon.vue';
+import ArchivePdfPageTaggerPane from '@/components/ArchivePdfPageTaggerPane.vue';
+import ArchiveContractSubItemsPane from '@/components/ArchiveContractSubItemsPane.vue';
+import { useAuth } from '@/stores/auth';
 import { useToast } from '@/stores/toast';
 import {
   PERSONNEL_FACT_SECTIONS,
@@ -25,18 +28,28 @@ import {
   stripAutoReviewRemarks,
 } from '@/utils/format';
 
-const props = defineProps<{
-  entity: ArchiveEntitySummary | null;
-}>();
+const props = withDefaults(
+  defineProps<{
+    entity: ArchiveEntitySummary | null;
+    initialTab?: 'info' | 'pages' | 'subitems';
+  }>(),
+  {
+    initialTab: 'info',
+  },
+);
 
 const emit = defineEmits<{
   close: [];
   saved: [entity: ArchiveEntitySummary | null];
 }>();
 
+const { isSuperadmin } = useAuth();
 const toast = useToast();
 const saving = ref(false);
 const errorText = ref('');
+const activeTab = ref<'info' | 'pages' | 'subitems'>('info');
+const isContract = computed(() => props.entity?.category === 'performance_contract');
+const modalMaxWidth = computed(() => (isContract.value && activeTab.value === 'pages' ? '1080px' : '820px'));
 
 // AI smart-fill from uploaded old resume (.docx/.pdf) or certificate scan (.png/.jpg/.webp)
 const resumeFileInput = ref<HTMLInputElement | null>(null);
@@ -299,7 +312,18 @@ function initFromEntity(ent: ArchiveEntitySummary | null) {
   void loadPersonnelRoles(ent);
 }
 
-watch(() => props.entity, initFromEntity, { immediate: true });
+watch(
+  [() => props.entity, () => props.initialTab],
+  ([ent, tab]) => {
+    initFromEntity(ent);
+    activeTab.value = ent?.category === 'performance_contract' ? (tab || 'info') : 'info';
+  },
+  { immediate: true },
+);
+
+function handleSubPaneSaved(updated: ArchiveEntitySummary | null) {
+  emit('saved', updated);
+}
 
 async function submit(forceVerified: boolean) {
   const ent = props.entity;
@@ -385,6 +409,7 @@ async function submit(forceVerified: boolean) {
       `同步更新 ${res.updated_materials} 件原件并刷新索引`,
     );
     emit('saved', res.entity);
+    emit('close');
   } catch (err) {
     errorText.value = err instanceof ApiError ? err.message : '保存套包卡片失败。';
   } finally {
@@ -396,11 +421,18 @@ async function submit(forceVerified: boolean) {
 <template>
   <Teleport to="body">
     <div v-if="entity" class="modal-backdrop" @click.self="!saving && emit('close')" @keydown.esc.stop="!saving && emit('close')">
-      <section class="modal-panel wide" style="max-width: 780px" role="dialog" aria-modal="true" aria-label="档案信息与人工核定" data-testid="package-card-modal">
+      <section
+        class="modal-panel wide"
+        :style="{ maxWidth: modalMaxWidth, width: activeTab === 'pages' && isContract ? '96vw' : '100%' }"
+        role="dialog"
+        aria-modal="true"
+        aria-label="档案信息与人工核定"
+        data-testid="package-card-modal"
+      >
         <header class="modal-header">
           <div>
             <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
-              <h3 class="card-title">档案信息与人工核定</h3>
+              <h3 class="card-title">{{ isContract ? '合同档案详情' : '档案信息与人工核定' }}</h3>
               <span class="badge badge-muted">{{ categoryLabel(entity.category) }}</span>
               <span
                 class="badge"
@@ -410,7 +442,13 @@ async function submit(forceVerified: boolean) {
               </span>
             </div>
             <div class="subtle" style="font-size: 12px; margin-top: 2px">
-              核对或修改这份档案的基本信息；点击「保存并人工核定锁定」后，后续自动同步或 AI 批量识别都不会覆盖你确认过的数据
+              {{
+                activeTab === 'pages' && isContract
+                  ? `${entity.title} · 懒加载翻看原件并标注投标核心页`
+                  : activeTab === 'subitems' && isContract
+                    ? `${entity.title} · 维护综合合同专业分项与多粒度检索向量`
+                    : '核对或修改这份档案的基本信息；点击「保存并标记已核验」后，后续同步或 AI 批量识别不会覆盖已确认数据'
+              }}
             </div>
           </div>
           <button type="button" class="btn btn-ghost btn-sm" :disabled="saving" @click="emit('close')">
@@ -418,6 +456,35 @@ async function submit(forceVerified: boolean) {
           </button>
         </header>
 
+        <div v-if="isContract" style="padding: 0 22px; border-bottom: 1px solid var(--border-hairline); background: var(--bg-surface)">
+          <Tabs v-model:activeKey="activeTab" size="small" :tab-bar-style="{ marginBottom: 0 }">
+            <TabPane key="info" tab="档案信息" />
+            <TabPane key="pages" tab="关键页标注" />
+            <TabPane key="subitems" tab="专业分项" />
+          </Tabs>
+        </div>
+
+        <ArchivePdfPageTaggerPane
+          v-if="isContract && activeTab === 'pages'"
+          :entity-id="entity.entity_id"
+          :entity-title="entity.title"
+          :editable="isSuperadmin"
+          show-close
+          @close="emit('close')"
+          @saved="handleSubPaneSaved"
+        />
+
+        <ArchiveContractSubItemsPane
+          v-else-if="isContract && activeTab === 'subitems'"
+          :entity-id="entity.entity_id"
+          :title="entity.title"
+          :editable="isSuperadmin"
+          show-close
+          @close="emit('close')"
+          @saved="() => handleSubPaneSaved(null)"
+        />
+
+        <template v-else>
         <div class="modal-body stack-md" style="max-height: 68vh; overflow-y: auto">
           <div v-if="errorText" class="banner banner-danger" role="alert">
             <Icon name="alert" :size="15" />
@@ -426,7 +493,7 @@ async function submit(forceVerified: boolean) {
 
           <div class="field">
             <label class="field-label" for="pkg-card-title">套包 / 项目名称 *</label>
-            <input id="pkg-card-title" v-model="form.title" class="input" maxlength="200" />
+            <Input id="pkg-card-title" v-model:value="form.title" :maxlength="200" :disabled="!isSuperadmin" />
           </div>
 
           <div class="grid-3">
@@ -577,15 +644,22 @@ async function submit(forceVerified: boolean) {
                       style="width: 100%"
                       @update:value="(v) => (facts[spec.key] = typeof v === 'string' ? v : '')"
                     />
-                    <input
+                    <InputNumber
+                      v-else-if="spec.kind === 'number'"
+                      :id="`pkg-fact-${spec.key}`"
+                      :value="facts[spec.key] === '' || facts[spec.key] === undefined || facts[spec.key] === false ? undefined : Number(facts[spec.key])"
+                      :min="0"
+                      style="width: 100%"
+                      :placeholder="spec.placeholder"
+                      @update:value="(v) => (facts[spec.key] = v === null || v === undefined ? '' : String(v))"
+                    />
+                    <Input
                       v-else
                       :id="`pkg-fact-${spec.key}`"
-                      v-model="facts[spec.key]"
-                      class="input"
-                      :type="spec.kind"
-                      :step="spec.kind === 'number' ? 'any' : undefined"
+                      :value="typeof facts[spec.key] === 'boolean' ? '' : String(facts[spec.key] ?? '')"
                       :maxlength="spec.maxLength"
                       :placeholder="spec.placeholder"
+                      @update:value="(v) => (facts[spec.key] = String(v ?? ''))"
                     />
                   </template>
                 </div>
@@ -631,15 +705,22 @@ async function submit(forceVerified: boolean) {
                     style="width: 100%"
                     @update:value="(v) => (facts[spec.key] = typeof v === 'string' ? v : '')"
                   />
-                  <input
+                  <InputNumber
+                    v-else-if="spec.kind === 'number'"
+                    :id="`pkg-fact-${spec.key}`"
+                    :value="facts[spec.key] === '' || facts[spec.key] === undefined || facts[spec.key] === false ? undefined : Number(facts[spec.key])"
+                    :min="0"
+                    style="width: 100%"
+                    :placeholder="spec.placeholder"
+                    @update:value="(v) => (facts[spec.key] = v === null || v === undefined ? '' : String(v))"
+                  />
+                  <Input
                     v-else
                     :id="`pkg-fact-${spec.key}`"
-                    v-model="facts[spec.key]"
-                    class="input"
-                    :type="spec.kind"
-                    :step="spec.kind === 'number' ? 'any' : undefined"
+                    :value="typeof facts[spec.key] === 'boolean' ? '' : String(facts[spec.key] ?? '')"
                     :maxlength="spec.maxLength"
                     :placeholder="spec.placeholder"
+                    @update:value="(v) => (facts[spec.key] = String(v ?? ''))"
                   />
                 </template>
               </div>
@@ -726,20 +807,19 @@ async function submit(forceVerified: boolean) {
                       {{ opt.label }}
                     </SelectOption>
                   </Select>
-                  <input
-                    v-model="row.role_name"
-                    class="input"
-                    style="height: 32px; font-size: 12.5px"
-                    maxlength="60"
+                  <Input
+                    v-model:value="row.role_name"
+                    size="small"
+                    :maxlength="60"
                     placeholder="具体岗位名"
-                    @input="rolesDirty = true"
+                    @change="rolesDirty = true"
                   />
                 </div>
                 <div
                   v-if="row.binding_status === 'ambiguous' && row.candidate_people.length"
                   style="margin-top: 6px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 11.5px"
                 >
-                  <span style="color: var(--warning-text, #92400e); font-weight: 500">系统内存在重名，请点选确认：</span>
+                  <span style="color: var(--warning); font-weight: 500">系统内存在重名，请点选确认：</span>
                   <button
                     v-for="cand in row.candidate_people"
                     :key="cand.entity_id"
@@ -753,7 +833,7 @@ async function submit(forceVerified: boolean) {
                 </div>
                 <div
                   v-else-if="row.binding_status === 'unlinked' && row.person_name"
-                  style="margin-top: 4px; font-size: 11.5px; color: var(--warning-text, #92400e)"
+                  style="margin-top: 4px; font-size: 11.5px; color: var(--warning)"
                 >
                   系统人员库暂未查到「{{ row.person_name }}」，可从上方下拉手动指定对应员工，或点「非本司忽略」；若该员工尚未建档，日后建档时系统会自动关联。
                 </div>
@@ -777,7 +857,7 @@ async function submit(forceVerified: boolean) {
               <div
                 v-for="rc in relatedContracts"
                 :key="rc.role_id"
-                style="display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; font-size: 12px"
+                style="display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 8px; border: 1px solid var(--border-hairline); border-radius: 6px; font-size: 12px"
               >
                 <div style="min-width: 0">
                   <div style="font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">
@@ -808,23 +888,24 @@ async function submit(forceVerified: boolean) {
 
           <div class="field">
             <label class="field-label" for="pkg-card-note">核验 / 变更备注（选填）</label>
-            <input
+            <Input
               id="pkg-card-note"
-              v-model="form.review_note"
-              class="input"
-              maxlength="400"
+              v-model:value="form.review_note"
+              :maxlength="400"
+              :disabled="!isSuperadmin"
               placeholder="例如：已核对合同原件金额 104.34 万元、双方签章页及竣工验收单"
             />
           </div>
         </div>
 
         <footer class="modal-footer">
-          <button type="button" class="btn btn-secondary" :disabled="saving" @click="emit('close')">取消</button>
-          <button type="button" class="btn btn-secondary" :disabled="saving" @click="submit(false)">
+          <button type="button" class="btn btn-secondary" :disabled="saving" @click="emit('close')">{{ isSuperadmin ? '取消' : '关闭' }}</button>
+          <button v-if="isSuperadmin" type="button" class="btn btn-secondary" :disabled="saving" @click="submit(false)">
             <span v-if="saving" class="spinner" />
             <span>仅保存修改</span>
           </button>
           <button
+            v-if="isSuperadmin"
             type="button"
             class="btn btn-primary"
             :disabled="saving"
@@ -835,6 +916,7 @@ async function submit(forceVerified: boolean) {
             <span>保存并标记「已核验」</span>
           </button>
         </footer>
+        </template>
       </section>
     </div>
   </Teleport>

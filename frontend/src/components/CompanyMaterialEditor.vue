@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { reactive, ref, watch } from 'vue';
-import { Checkbox, DatePicker, Select, SelectOption } from 'ant-design-vue';
+import { computed, reactive, ref, watch } from 'vue';
+import { Checkbox, Collapse, CollapsePanel, DatePicker, Input, InputNumber, Select, SelectOption } from 'ant-design-vue';
+import Icon from '@/components/Icon.vue';
 import { api, ApiError } from '@/api/client';
 import type { ArchiveEntitySummary, MaterialCategory, MaterialDetail, MaterialStatus } from '@/api/types';
 import { useAuth } from '@/stores/auth';
@@ -8,8 +9,8 @@ import { useToast } from '@/stores/toast';
 import { MATERIAL_CATEGORIES, STRUCTURED_FACT_SCHEMAS, categoryLabel } from '@/utils/format';
 import { collectStructuredFacts, makeAutoGroupKey, materialDisplayFacts, parsePages, parseTags, resetFactsObject } from '@/utils/materialFields';
 
-const props = defineProps<{ material: MaterialDetail }>();
-const emit = defineEmits<{ updated: [] }>();
+const props = defineProps<{ material: MaterialDetail; ingestBusy?: boolean }>();
+const emit = defineEmits<{ updated: []; 'ingest-started': [] }>();
 const { isSuperadmin } = useAuth();
 const toast = useToast();
 const editForm = reactive({
@@ -27,7 +28,22 @@ const editForm = reactive({
 const editFacts = reactive<Record<string, string | boolean>>({});
 const savingEdit = ref(false);
 const queueingIngest = ref(false);
+const ingestStatus = computed(() => props.material.ingest_status || null);
+const isIngestActive = computed(
+  () => queueingIngest.value || Boolean(props.ingestBusy) || ingestStatus.value === 'queued' || ingestStatus.value === 'running',
+);
+const isIngestDone = computed(() => ingestStatus.value === 'succeeded');
+const ingestButtonLabel = computed(() => {
+  if (queueingIngest.value) return '正在提交…';
+  if (ingestStatus.value === 'queued') return '排队识别中…';
+  if (ingestStatus.value === 'running') return '正在识别文字…';
+  if (ingestStatus.value === 'succeeded') return '✓ 已识别文字';
+  if (ingestStatus.value === 'failed') return '重新识别文字';
+  return '识别文字';
+});
 const newVersionFile = ref<File | null>(null);
+const newVersionInputRef = ref<HTMLInputElement | null>(null);
+const groupKeyCollapse = ref<string[]>([]);
 const uploadingVersion = ref(false);
 const detailError = ref('');
 const groupQuery = ref('');
@@ -158,12 +174,11 @@ async function handleSaveMaterialEdit() {
 }
 
 async function handleQueueIngest(materialId: string, version: number) {
-  if (!isSuperadmin.value) return;
+  if (!isSuperadmin.value || isIngestActive.value || isIngestDone.value) return;
   queueingIngest.value = true;
   try {
     await api.queueMaterialIngest(materialId, version);
-    toast.success('已开始文字识别', '系统会在后台读取原件并整理关键信息。');
-    emit('updated');
+    emit('ingest-started');
   } catch (err) {
     toast.error('触发解析入队失败', err instanceof ApiError ? err.message : '请稍后重试。');
   } finally {
@@ -217,18 +232,21 @@ async function handleUploadNewVersion() {
       <span style="font-weight: 600">编辑资料信息与所属成套资料（将保存为 v{{ material.version + 1 }}）</span>
       <button
         type="button"
-        class="btn btn-secondary btn-sm"
+        class="btn btn-sm"
+        :class="isIngestDone ? 'btn-ghost' : isIngestActive ? 'btn-soft' : 'btn-secondary'"
+        :title="isIngestDone ? '当前版本已完成文字识别；如需重新识别请上传新版本' : '读取原件文字并提取候选字段'"
         @click="handleQueueIngest(material.material_id, material.version)"
-        :disabled="queueingIngest"
+        :disabled="isIngestActive || isIngestDone || savingEdit || uploadingVersion"
       >
-        识别文字
+        <span v-if="isIngestActive" class="spinner" />
+        <span>{{ ingestButtonLabel }}</span>
       </button>
     </div>
     <div class="card-body stack-md">
       <div class="grid-3">
         <div class="field">
           <label class="field-label">资料名称</label>
-          <input v-model="editForm.name" class="input" />
+          <Input v-model:value="editForm.name" />
         </div>
         <div class="field">
           <label class="field-label">资料分类</label>
@@ -252,11 +270,11 @@ async function handleUploadNewVersion() {
         <label class="field-label">所属成套资料（可直接换归已有套包，或填新名称新建套包）</label>
         <div class="grid-2" style="gap: 8px; margin-bottom: 6px">
           <div style="display: flex; gap: 6px">
-            <input
-              v-model="groupQuery"
-              class="input"
+            <Input
+              v-model:value="groupQuery"
+              allow-clear
               placeholder="搜已有套包（合同号/名称/人名）…"
-              @keydown.enter.prevent="searchTargetGroups"
+              @pressEnter="searchTargetGroups"
             />
             <button type="button" class="btn btn-secondary btn-sm" :disabled="loadingGroups" @click="searchTargetGroups">
               {{ loadingGroups ? '搜…' : '查找' }}
@@ -276,11 +294,12 @@ async function handleUploadNewVersion() {
             </SelectOption>
           </Select>
         </div>
-        <input v-model="editForm.group_title" class="input" placeholder="留空表示独立单件；填写新名称并保存时自动创建新套包" />
-        <details class="fold-inline" style="margin-top: 6px">
-          <summary>高级：手动指定分组编号（{{ editForm.group_key || '自动' }}）</summary>
-          <input v-model="editForm.group_key" class="input mono" style="margin-top: 6px" placeholder="小写字母、数字、短横线或下划线" />
-        </details>
+        <Input v-model:value="editForm.group_title" placeholder="留空表示独立单件；填写新名称并保存时自动创建新套包" />
+        <Collapse v-model:activeKey="groupKeyCollapse" ghost size="small" style="margin-top: 4px">
+          <CollapsePanel key="gkey" :header="`高级：手动指定分组编号（${editForm.group_key || '自动'}）`">
+            <Input v-model:value="editForm.group_key" class="mono" placeholder="小写字母、数字、短横线或下划线" />
+          </CollapsePanel>
+        </Collapse>
       </div>
 
       <div class="profile-section-card stack-sm">
@@ -319,15 +338,31 @@ async function handleUploadNewVersion() {
               >
                 <SelectOption v-for="option in spec.options" :key="option.value" :value="option.value">{{ option.label }}</SelectOption>
               </Select>
-              <input
+              <DatePicker
+                v-else-if="spec.kind === 'date'"
+                :id="`edit-fact-${spec.key}`"
+                :value="editFacts[spec.key] ? String(editFacts[spec.key]) : undefined"
+                value-format="YYYY-MM-DD"
+                placeholder="选择日期"
+                style="width: 100%"
+                @update:value="(v) => (editFacts[spec.key] = typeof v === 'string' ? v : '')"
+              />
+              <InputNumber
+                v-else-if="spec.kind === 'number'"
+                :id="`edit-fact-${spec.key}`"
+                :value="editFacts[spec.key] === '' || editFacts[spec.key] === undefined || editFacts[spec.key] === false ? undefined : Number(editFacts[spec.key])"
+                :min="0"
+                style="width: 100%"
+                :placeholder="spec.placeholder"
+                @update:value="(v) => (editFacts[spec.key] = v === null || v === undefined ? '' : String(v))"
+              />
+              <Input
                 v-else
                 :id="`edit-fact-${spec.key}`"
-                v-model="editFacts[spec.key]"
-                class="input"
-                :type="spec.kind"
-                :step="spec.kind === 'number' ? 'any' : undefined"
+                :value="typeof editFacts[spec.key] === 'boolean' ? '' : String(editFacts[spec.key] ?? '')"
                 :maxlength="spec.maxLength"
                 :placeholder="spec.placeholder"
+                @update:value="(v) => (editFacts[spec.key] = String(v ?? ''))"
               />
             </template>
           </div>
@@ -357,18 +392,18 @@ async function handleUploadNewVersion() {
         </div>
         <div class="field">
           <label class="field-label">PDF 选定页（可选）</label>
-          <input v-model="editForm.pagesText" class="input" placeholder="如：1,2" />
+          <Input v-model:value="editForm.pagesText" placeholder="如：1,2" />
         </div>
       </div>
 
       <div class="grid-2">
         <div class="field">
           <label class="field-label">标签（逗号分隔）</label>
-          <input v-model="editForm.tagsText" class="input" />
+          <Input v-model:value="editForm.tagsText" />
         </div>
         <div class="field">
           <label class="field-label">本次变更备注</label>
-          <input v-model="editForm.source_note" class="input" placeholder="选填" />
+          <Input v-model:value="editForm.source_note" placeholder="选填" />
         </div>
       </div>
 
@@ -376,7 +411,7 @@ async function handleUploadNewVersion() {
         <button
           type="button"
           class="btn btn-primary btn-sm"
-          :disabled="savingEdit"
+          :disabled="savingEdit || isIngestActive"
           @click="handleSaveMaterialEdit"
         >
           <span v-if="savingEdit" class="spinner" />
@@ -391,16 +426,33 @@ async function handleUploadNewVersion() {
     <div class="card-header">
       <span style="font-weight: 600">上传替换原件（生成新版本，旧版本仍保留供历史标书溯源）</span>
     </div>
-    <div class="card-body" style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap">
+    <div class="card-body" style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
       <input
+        ref="newVersionInputRef"
         type="file"
         accept=".pdf,.docx,.xlsx,.png,.jpg,.jpeg"
+        style="display: none"
         @change="onNewVersionFileChange"
       />
+      <div
+        class="file-picker-trigger"
+        style="flex: 1; min-width: 220px"
+        role="button"
+        tabindex="0"
+        @click="newVersionInputRef?.click()"
+        @keydown.enter.prevent="newVersionInputRef?.click()"
+      >
+        <div style="display: flex; align-items: center; gap: 7px; min-width: 0">
+          <Icon name="upload" :size="14" />
+          <span v-if="newVersionFile" class="file-picker-name">{{ newVersionFile.name }}</span>
+          <span v-else>点击选择替换原件（PDF / DOCX / XLSX / PNG / JPG）</span>
+        </div>
+        <span class="subtle" style="font-size: 12px; flex-shrink: 0">{{ newVersionFile ? '更换' : '选择文件' }}</span>
+      </div>
       <button
         type="button"
         class="btn btn-secondary btn-sm"
-        :disabled="!newVersionFile || uploadingVersion"
+        :disabled="!newVersionFile || uploadingVersion || isIngestActive"
         @click="handleUploadNewVersion"
       >
         <span v-if="uploadingVersion" class="spinner" />

@@ -286,8 +286,10 @@ def create_deepseek_ocr(ctx, options: dict):
     if replay_only and (ctx.execution_config.get("run_purpose") not in DIAGNOSTIC_PURPOSES or ctx.artifact_scope != "diagnostic"):
         _fail("OCR_REPLAY_DIAGNOSTIC_SCOPE_REQUIRED")
     fingerprint = official.engine_fingerprint(provider)
-    automatic_production = (ctx.execution_config.get("run_purpose") == DEFAULT_AUTOMATIC_CHAIN
-                            and local.live_targets is None and local.recorded_targets is None)
+    automatic_production = (
+        ctx.execution_config.get("run_purpose") == DEFAULT_AUTOMATIC_CHAIN
+        or ctx.execution_config.get("pipeline") == "material_ingest"
+    ) and local.live_targets is None and local.recorded_targets is None
     stopped = None
 
     def recognize(raw_request: dict) -> dict:

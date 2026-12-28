@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
-import { Checkbox, DatePicker, Select, SelectOption } from 'ant-design-vue';
+import { Checkbox, DatePicker, Input, InputNumber, Select, SelectOption } from 'ant-design-vue';
 import { api, ApiError } from '@/api/client';
 import type {
   ArchiveEntityPageItem,
@@ -707,25 +707,24 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown));
             <div class="stack-sm">
               <div class="field">
                 <label class="field-label" for="fr-title">项目 / 合同名称 *</label>
-                <input id="fr-title" v-model="form.title" class="input" maxlength="200" />
+                <Input id="fr-title" v-model:value="form.title" :maxlength="200" />
               </div>
 
               <div class="grid-2">
                 <div class="field">
                   <label class="field-label" for="fr-code">合同编号</label>
-                  <input id="fr-code" v-model="form.contract_code" class="input" maxlength="80" placeholder="例如 HT-26-03" />
+                  <Input id="fr-code" v-model:value="form.contract_code" :maxlength="80" placeholder="例如 HT-26-03" />
                 </div>
                 <div class="field">
                   <label class="field-label" for="fr-year">
                     签订年份
                     <span v-if="missingFieldSet.has('signed_year')" class="fr-missing-tag">缺</span>
                   </label>
-                  <input
+                  <Input
                     id="fr-year"
-                    v-model="form.signed_year"
-                    class="input"
+                    v-model:value="form.signed_year"
                     :class="{ 'input-warn': missingFieldSet.has('signed_year') }"
-                    maxlength="4"
+                    :maxlength="4"
                     placeholder="例如 2026"
                   />
                 </div>
@@ -736,12 +735,11 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown));
                   业主 / 采购单位
                   <span v-if="missingFieldSet.has('client_name')" class="fr-missing-tag">缺</span>
                 </label>
-                <input
+                <Input
                   id="fr-client"
-                  v-model="form.client_name"
-                  class="input"
+                  v-model:value="form.client_name"
                   :class="{ 'input-warn': missingFieldSet.has('client_name') }"
-                  maxlength="190"
+                  :maxlength="190"
                   placeholder="对照左侧合同封面或签章页填写"
                 />
               </div>
@@ -752,20 +750,19 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown));
                     合同金额（万元）
                     <span v-if="missingFieldSet.has('contract_amount_wan')" class="fr-missing-tag">缺</span>
                   </label>
-                  <input
+                  <InputNumber
                     id="fr-amount"
-                    v-model="form.contract_amount_wan"
-                    class="input"
+                    :value="form.contract_amount_wan === '' ? undefined : Number(form.contract_amount_wan)"
                     :class="{ 'input-warn': missingFieldSet.has('contract_amount_wan') }"
-                    type="number"
-                    step="any"
-                    min="0"
+                    :min="0"
+                    style="width: 100%"
                     placeholder="含税总价，单位万元"
+                    @update:value="(v) => (form.contract_amount_wan = v === null || v === undefined ? '' : String(v))"
                   />
                 </div>
                 <div class="field">
                   <label class="field-label" for="fr-pm">项目经理 / 负责人</label>
-                  <input id="fr-pm" v-model="form.project_manager_name" class="input" maxlength="60" placeholder="合同未写可留空" />
+                  <Input id="fr-pm" v-model:value="form.project_manager_name" :maxlength="60" placeholder="合同未写可留空" />
                 </div>
               </div>
 
@@ -842,7 +839,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown));
                       v-if="r.binding_status === 'ambiguous' && r.candidate_people.length"
                       style="display: flex; gap: 4px; flex-wrap: wrap; align-items: center; font-size: 11px"
                     >
-                      <span style="color: var(--warning-text, #92400e)">重名点选：</span>
+                      <span style="color: var(--warning)">重名点选：</span>
                       <button
                         v-for="c in r.candidate_people"
                         :key="c.entity_id"
@@ -886,21 +883,19 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown));
               <div class="grid-2">
                 <div class="field">
                   <label class="field-label" for="fr-contact-name">发包人联系人（选填）</label>
-                  <input
+                  <Input
                     id="fr-contact-name"
-                    v-model="form.client_contact_name"
-                    class="input"
-                    maxlength="60"
+                    v-model:value="form.client_contact_name"
+                    :maxlength="60"
                     placeholder="甲方经办人/负责人姓名"
                   />
                 </div>
                 <div class="field">
                   <label class="field-label" for="fr-contact-phone">发包人联系电话（选填）</label>
-                  <input
+                  <Input
                     id="fr-contact-phone"
-                    v-model="form.client_contact_phone"
-                    class="input"
-                    maxlength="40"
+                    v-model:value="form.client_contact_phone"
+                    :maxlength="40"
                     placeholder="简历表发包人栏自动带出"
                   />
                 </div>
@@ -908,22 +903,20 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown));
 
               <div class="field">
                 <label class="field-label" for="fr-scope">专业 / 工程范围</label>
-                <input
+                <Input
                   id="fr-scope"
-                  v-model="form.service_scope"
-                  class="input"
-                  maxlength="200"
+                  v-model:value="form.service_scope"
+                  :maxlength="200"
                   placeholder="例如：阴极保护材料采购、交流排流器施工"
                 />
               </div>
 
               <div class="field">
                 <label class="field-label" for="fr-overview">工程概况说明（选填）</label>
-                <input
+                <Input
                   id="fr-overview"
-                  v-model="form.project_overview"
-                  class="input"
-                  maxlength="200"
+                  v-model:value="form.project_overview"
+                  :maxlength="200"
                   placeholder="简明概括规模与内容，供人员简历表自动引用"
                 />
               </div>
@@ -940,11 +933,10 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown));
 
               <div class="field">
                 <label class="field-label" for="fr-remarks">人工备注（选填，核定后自动清除系统提示）</label>
-                <input
+                <Input
                   id="fr-remarks"
-                  v-model="form.remarks"
-                  class="input"
-                  maxlength="180"
+                  v-model:value="form.remarks"
+                  :maxlength="180"
                   placeholder="例如：框架协议无固定总价，以实际订单结算为准"
                 />
               </div>

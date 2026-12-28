@@ -336,6 +336,19 @@ def recognize(ctx, *, image_path, image_sha256, identity, options, numeric_refer
                           purchase_key, operation, validate_result, slot, reserve, guard, credential)
 
 
+def _resolve_credential(auth_env: str) -> str:
+    secret = os.environ.get(auth_env, "")
+    if not secret and auth_env == "COMPANY_BID_DEEPSEEK_API_KEY":
+        key_file = os.environ.get("COMPANY_BID_SEMI_FINISHED_KEY_FILE", "").strip()
+        if key_file:
+            try:
+                with Path(key_file).open("rb") as handle:
+                    secret = handle.read(4097).decode("utf-8-sig").strip()
+            except (OSError, ValueError):
+                secret = ""
+    return secret
+
+
 def _recognize(ctx, image_path, image_sha256, identity, options, numeric_reference,
                purchase_key, operation, validate_result, slot, reserve, guard, credential):
     preflight = uuid.uuid4().hex
@@ -356,7 +369,7 @@ def _recognize(ctx, image_path, image_sha256, identity, options, numeric_referen
         _require(isinstance(identity, dict) and len(json_bytes(identity)) <= 65536
                  and identity.get("image_sha256") == image_sha256, "MATERIAL_OCR_IDENTITY_INVALID")
         if adapter is None:
-            secret = credential() if credential is not None else os.environ.get(config["auth_env"], "")
+            secret = credential() if credential is not None else _resolve_credential(config["auth_env"])
         else:
             secret = "platform-offline-test-credential"
         _require(15 < len(secret) < 512 and not any(c.isspace() for c in secret), "MATERIAL_OCR_CREDENTIAL_MISSING")

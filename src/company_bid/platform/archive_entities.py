@@ -1760,7 +1760,29 @@ def query_entities(
     elif status:
         where.append("status = %s")
         params.append(status)
-    if verification_status:
+    _review_remarks_expr = (
+        "(COALESCE(structured_facts->>'remarks', '') ~ "
+        "'(【需核对】|【内网OCR低可信/风险页待核|【原件与台账存在差异待核】)' "
+        "OR (verification_status <> 'ai_extracted' AND "
+        "POSITION('金额取自发票目录名候选' IN COALESCE(structured_facts->>'remarks', '')) > 0))"
+    )
+    _needs_review_expr = (
+        "(verification_status <> 'human_verified' AND ("
+        "verification_status = 'pending_review' "
+        f"OR {_review_remarks_expr} "
+        "OR (category = 'performance_contract' AND verification_status = 'ai_extracted' "
+        "AND (COALESCE(client_name, '') = '' OR amount_wan IS NULL OR sign_year IS NULL))"
+        "))"
+    )
+    if verification_status == "needs_review":
+        where.append(_needs_review_expr)
+    elif verification_status == "unrecognized":
+        where.append(
+            f"(verification_status IN ('scanned_raw', 'auto_indexed') AND NOT {_review_remarks_expr})"
+        )
+    elif verification_status == "ai_extracted_clean":
+        where.append(f"(verification_status = 'ai_extracted' AND NOT {_needs_review_expr})")
+    elif verification_status:
         where.append("verification_status = %s")
         params.append(verification_status)
     if missing_flag:
@@ -1846,6 +1868,7 @@ def query_entities(
 
     order_map = {
         "updated_desc": "updated_at DESC, entity_id ASC",
+        "needs_review_first": f"CASE WHEN {_needs_review_expr} THEN 0 ELSE 1 END ASC, amount_wan DESC NULLS LAST, updated_at DESC, entity_id ASC",
         "year_desc": "sign_year DESC NULLS LAST, amount_wan DESC NULLS LAST, entity_id ASC",
         "year_asc": "sign_year ASC NULLS LAST, entity_id ASC",
         "amount_desc": "amount_wan DESC NULLS LAST, sign_year DESC NULLS LAST, entity_id ASC",

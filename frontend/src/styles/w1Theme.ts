@@ -135,5 +135,30 @@ export const w1Theme = {
     DatePicker: {
       colorBorder: '#d3c7b6',
     },
+    Input: {
+      colorBorder: '#d3c7b6',
+      colorPrimaryHover: '#b0a293',
+    },
+    InputNumber: {
+      colorBorder: '#d3c7b6',
+      colorPrimaryHover: '#b0a293',
+    },
+    Slider: {
+      colorPrimaryBorder: '#c2532d',
+      colorPrimaryBorderHover: '#a64120',
+    },
+    Collapse: {
+      colorBorder: '#e5ddd0',
+      colorBgContainer: '#fffdf9',
+      colorFillAlter: '#faf6f0',
+    },
+    Tabs: {
+      colorPrimary: '#c2532d',
+      colorPrimaryHover: '#a64120',
+      colorPrimaryActive: '#9e3e1d',
+    },
+    Pagination: {
+      colorBgContainer: '#fffdf9',
+    },
   },
 };

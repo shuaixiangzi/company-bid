@@ -49,6 +49,7 @@ _INPUT_SCHEMA = {
 
 class IngestRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    version: int | None = Field(None, ge=1, le=2**31 - 1)
 
 
 class ContractSubItemWrite(BaseModel):
@@ -64,7 +65,6 @@ class ContractSubItemWrite(BaseModel):
 class ContractSubItemsReplaceRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     sub_items: list[ContractSubItemWrite] = Field(default_factory=list, max_length=100)
-    version: int | None = Field(None, ge=1, le=2**31 - 1)
 
 
 class ContractPersonnelRoleWrite(BaseModel):

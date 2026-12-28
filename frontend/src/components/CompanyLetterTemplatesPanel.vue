@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue';
-import { Switch } from 'ant-design-vue';
+import { Input, InputNumber, Select, SelectOption, Switch, Textarea } from 'ant-design-vue';
 import { api, ApiError } from '@/api/client';
 import type {
   LetterPlaceholderItem,
@@ -49,7 +49,7 @@ const editingId = ref<string | null>(null);
 const saving = ref(false);
 const studioDownloading = ref(false);
 const formError = ref('');
-const bodyTextareaRef = ref<HTMLTextAreaElement | null>(null);
+const bodyTextareaRef = ref<{ resizableTextArea?: { textArea?: HTMLTextAreaElement }; $el?: HTMLElement } | null>(null);
 
 // Word (.docx) snippet AI import modal
 const importModalOpen = ref(false);
@@ -195,7 +195,11 @@ function openEditStudio(item: LetterTemplateItem) {
 }
 
 function insertPlaceholder(token: string) {
-  const el = bodyTextareaRef.value;
+  const inst = bodyTextareaRef.value;
+  const el =
+    inst?.resizableTextArea?.textArea ||
+    (inst?.$el?.tagName === 'TEXTAREA' ? (inst.$el as HTMLTextAreaElement) : inst?.$el?.querySelector?.('textarea')) ||
+    null;
   if (!el) {
     form.body_text += token;
     return;
@@ -579,43 +583,43 @@ async function runWordExtract() {
             <div v-if="formError" class="lt-form-error">{{ formError }}</div>
 
             <div class="lt-row-2">
-              <label class="lt-field">
+              <div class="lt-field">
                 <span>模板名称 *</span>
-                <input v-model="form.title" type="text" placeholder="如：保密承诺书" />
-              </label>
-              <label class="lt-field">
+                <Input v-model:value="form.title" placeholder="如：保密承诺书" />
+              </div>
+              <div class="lt-field">
                 <span>所属分类</span>
-                <select v-model="form.category">
-                  <option v-for="c in categories" :key="c" :value="c">{{ c }}</option>
-                </select>
-              </label>
+                <Select v-model:value="form.category" style="width: 100%">
+                  <SelectOption v-for="c in categories" :key="c" :value="c">{{ c }}</SelectOption>
+                </Select>
+              </div>
             </div>
 
             <div class="lt-row-2">
-              <label class="lt-field">
+              <div class="lt-field">
                 <span>适用标类（顿号分隔）</span>
-                <input v-model="form.bid_types_text" type="text" placeholder="通用 / 工程施工、服务类" />
-              </label>
-              <label class="lt-field">
+                <Input v-model:value="form.bid_types_text" placeholder="通用 / 工程施工、服务类" />
+              </div>
+              <div class="lt-field">
                 <span>排序权重（越小越靠前）</span>
-                <input v-model.number="form.sort_order" type="number" min="0" max="9999" />
-              </label>
+                <InputNumber v-model:value="form.sort_order" :min="0" :max="9999" :precision="0" style="width: 100%" />
+              </div>
             </div>
 
-            <label class="lt-field">
+            <div class="lt-field">
               <span>什么时候选用（一句话概括）*</span>
-              <input v-model="form.trigger_hint" type="text" placeholder="如：招标要求提交保密承诺书且未提供固定格式时选用。" />
-            </label>
+              <Input v-model:value="form.trigger_hint" placeholder="如：招标要求提交保密承诺书且未提供固定格式时选用。" />
+            </div>
 
-            <label class="lt-field">
+            <div class="lt-field">
               <span>与招标文件冲突时的退让条件</span>
-              <textarea v-model="form.when_to_skip" rows="2"></textarea>
-            </label>
+              <Textarea v-model:value="form.when_to_skip" :rows="2" />
+            </div>
 
-            <label class="lt-field">
+            <div class="lt-field">
               <span>抬头称呼</span>
-              <input v-model="form.salutation" type="text" placeholder="致：{{采购人名称}}" />
-            </label>
+              <Input v-model:value="form.salutation" placeholder="致：{{采购人名称}}" />
+            </div>
 
             <div class="lt-field">
               <div class="lt-field-label-row">
@@ -634,27 +638,27 @@ async function runWordExtract() {
                   + {{ ph.label }}
                 </button>
               </div>
-              <textarea
+              <Textarea
                 ref="bodyTextareaRef"
-                v-model="form.body_text"
-                rows="9"
+                v-model:value="form.body_text"
+                :rows="9"
                 placeholder="输入正式严谨的承诺条文，项目可变项用 {{采购人名称}}、{{项目名称}}、{{项目编号}} 占位。"
-              ></textarea>
+              />
             </div>
 
-            <label class="lt-field">
+            <div class="lt-field">
               <span>落款签章行（每行一行，导出自动右移对齐）</span>
-              <textarea v-model="form.signoff_text" rows="3"></textarea>
-            </label>
+              <Textarea v-model:value="form.signoff_text" :rows="3" />
+            </div>
 
-            <label class="lt-field">
+            <div class="lt-field">
               <span>AI 核补要点（提醒 AI 选用后需对照招标原文补齐哪些特有要件）</span>
-              <textarea
-                v-model="form.adapt_notes"
-                rows="2"
+              <Textarea
+                v-model:value="form.adapt_notes"
+                :rows="2"
                 placeholder="如：核对本次招标原文要求的核查起止日期、指定查询网站与特殊失信条款，不得漏项。"
-              ></textarea>
-            </label>
+              />
+            </div>
           </div>
 
           <!-- Right Live A4 Preview -->
@@ -740,14 +744,13 @@ async function runWordExtract() {
             </div>
           </div>
 
-          <label class="lt-field">
+          <div class="lt-field">
             <span>补充关注点（可选）</span>
-            <input
-              v-model="importHint"
-              type="text"
+            <Input
+              v-model:value="importHint"
               placeholder="如：只提取其中的《不拖欠农民工工资承诺书》，保留第1至第3条"
             />
-          </label>
+          </div>
         </div>
 
         <div class="lt-modal-footer">
@@ -1156,21 +1159,8 @@ async function runWordExtract() {
   flex-direction: column;
   gap: 5px;
   font-size: 12.5px;
-  color: #4b3b30;
+  color: var(--ink-secondary);
   font-weight: 600;
-}
-
-.lt-field input,
-.lt-field select,
-.lt-field textarea {
-  font-weight: 400;
-  font-size: 13px;
-  padding: 7px 10px;
-  border: 1px solid #dfd3c8;
-  border-radius: 8px;
-  color: #2b211a;
-  background: #fff;
-  font-family: inherit;
 }
 
 .lt-field-label-row {

@@ -1,6 +1,21 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
-import { Checkbox, DatePicker, Dropdown, Input, Menu, MenuItem, Segmented, Select, SelectOption } from 'ant-design-vue';
+import { useRouter } from 'vue-router';
+import {
+  Checkbox,
+  Collapse,
+  CollapsePanel,
+  DatePicker,
+  Dropdown,
+  Input,
+  InputNumber,
+  Menu,
+  MenuDivider,
+  MenuItem,
+  Segmented,
+  Select,
+  SelectOption,
+} from 'ant-design-vue';
 import { api, ApiError } from '@/api/client';
 import type {
   ArchiveEntityFacetsResponse,
@@ -21,12 +36,12 @@ import { useToast } from '@/stores/toast';
 import {
   MATERIAL_CATEGORIES,
   MATERIAL_STATUS_META,
-  PERSONNEL_FACT_KEYS,
   PERSONNEL_STATUS_OPTIONS,
   PROFILE_FIELD_LIST,
   STRUCTURED_FACT_SCHEMAS,
   categoryLabel,
   extractArchiveReviewReason,
+  formatBytes,
   formatStructuredFactPills,
   resolveArchiveFourStatus,
   validityBadge,
@@ -53,6 +68,7 @@ import {
 import { type MaterialPreview, materialPreview } from '@/utils/materialPreview';
 import { inferFilenameHints, mergePerFileHints } from '@/utils/filenameHints';
 
+const router = useRouter();
 const { isSuperadmin } = useAuth();
 const toast = useToast();
 
@@ -67,21 +83,25 @@ const profileDraft = reactive<Record<string, string>>({});
 const profileSourceNote = ref('');
 const savingProfile = ref(false);
 
-// Library health & materials state
+// Library health & summary
 const health = ref<LibraryHealth | null>(null);
 const archiveSummary = ref<CompanyArchiveSummary | null>(null);
-const materials = ref<MaterialSummary[]>([]);
+const facets = ref<ArchiveEntityFacetsResponse | null>(null);
+const personnelAlerts = ref<PersonnelComplianceAlertsResponse | null>(null);
+const showPersonnelAlertsDetail = ref(false);
+
+// Unified 2-view mode: packages (server-paginated canonical view) vs files (flat single-file table)
+const viewMode = ref<'packages' | 'files'>('packages');
+const HOT_SINCE_YEAR = 2023;
+const TABLE_PAGE_SIZE = 50;
+
+// Filters
 const filterCategory = ref<string>('all');
 const filterStatus = ref<string>('all');
 const personnelFilters = reactive({ employment_status: 'all', dispatch_status: 'all' });
-const showPersonnelFilters = computed(() => filterCategory.value === 'personnel_social_security');
 const searchText = ref('');
 const debouncedSearch = ref('');
 let searchDebounceTimer: ReturnType<typeof setTimeout> | undefined;
-const TABLE_PAGE_SIZE = 50;
-const GROUP_PAGE_SIZE = 40;
-const visibleTableCount = ref(TABLE_PAGE_SIZE);
-const visibleGroupCount = ref(GROUP_PAGE_SIZE);
 
 watch(searchText, (val) => {
   clearTimeout(searchDebounceTimer);
@@ -94,10 +114,36 @@ onBeforeUnmount(() => {
   clearTimeout(searchDebounceTimer);
 });
 
-const viewMode = ref<'grouped' | 'table' | 'entities'>('grouped');
-const LARGE_ARCHIVE_THRESHOLD = 500;
-const HOT_SINCE_YEAR = 2023;
-const facets = ref<ArchiveEntityFacetsResponse | null>(null);
+// Contract / advanced filters (only active inside performance_contract category)
+const showAdvancedFilters = ref(false);
+const entityFilters = reactive({
+  tier: 'all' as 'all' | 'hot' | 'cold',
+  year_from: '',
+  year_to: '',
+  amount_min: undefined as number | undefined,
+  amount_max: undefined as number | undefined,
+  discipline_tag: 'all',
+  missing_flag: 'all',
+  verification_status: 'all',
+  personnel_binding: 'all' as 'all' | 'pending' | 'bound' | 'unassigned',
+  sort_by: 'updated_desc',
+});
+
+const isPersonnelCategory = computed(() => filterCategory.value === 'personnel_social_security');
+const isContractCategory = computed(() => filterCategory.value === 'performance_contract');
+
+const activeAdvancedFilterCount = computed(() => {
+  if (!isContractCategory.value) return 0;
+  let count = 0;
+  if (entityFilters.tier !== 'all' || entityFilters.year_from || entityFilters.year_to) count += 1;
+  if (entityFilters.amount_min != null || entityFilters.amount_max != null) count += 1;
+  if (entityFilters.discipline_tag !== 'all') count += 1;
+  if (entityFilters.missing_flag !== 'all') count += 1;
+  if (entityFilters.personnel_binding !== 'all') count += 1;
+  return count;
+});
+
+// Server-paginated entities (canonical package list)
 const entityItems = ref<ArchiveEntitySummary[]>([]);
 const entityTotal = ref(0);
 const entityPage = ref(1);
@@ -106,15 +152,24 @@ const entityLoading = ref(false);
 const entityExpanded = reactive<Record<string, boolean>>({});
 const entityPagesCache = reactive<Record<string, ArchiveEntityPagesResponse | undefined>>({});
 const entityPagesLoading = reactive<Record<string, boolean>>({});
-const personnelAlerts = ref<PersonnelComplianceAlertsResponse | null>(null);
-const showPersonnelAlertsDetail = ref(false);
+const directPreviewLoadingId = ref<string | null>(null);
+
+// Flat single-file materials (lazy-loaded on demand for files view & upload group selector)
+const materials = ref<MaterialSummary[]>([]);
+const materialsLoaded = ref(false);
+const materialsLoading = ref(false);
+const visibleTableCount = ref(TABLE_PAGE_SIZE);
+
+// Unified Batch Selection (hidden by default until user clicks "批量管理")
+const batchMode = ref(false);
+const selectedEntityIds = ref<string[]>([]);
+const selectedMaterialIds = ref<string[]>([]);
+const batchBusy = ref(false);
+
+// Modals
 const showDriveSyncModal = ref(false);
 const showBatchEnrichModal = ref(false);
 const batchEnrichPreset = ref<{ entityIds: string[] | null; title: string }>({ entityIds: null, title: '' });
-const selectedContractIds = ref<string[]>([]);
-const batchVerifying = ref(false);
-const filterVerificationStatus = ref<string>('all');
-const groupedSortBy = ref<'default' | 'amount_desc' | 'year_desc' | 'needs_review_first'>('default');
 const fastReviewModal = reactive<{
   open: boolean;
   queue: FastReviewQueueItem[];
@@ -124,205 +179,26 @@ const fastReviewModal = reactive<{
   queue: [],
   initialIndex: 0,
 });
-const cardModalEntity = ref<ArchiveEntitySummary | null>(null);
+const cardModalState = reactive<{
+  entity: ArchiveEntitySummary | null;
+  initialTab: 'info' | 'pages' | 'subitems';
+}>({
+  entity: null,
+  initialTab: 'info',
+});
 const pdfTaggerTarget = ref<{ entity_id: string; title: string } | null>(null);
 const monthlySsTarget = ref<{ group_key: string; person_name: string; group_title: string } | null>(null);
-const entityFilters = reactive({
-  tier: 'all' as 'all' | 'hot' | 'cold',
-  year_from: '',
-  year_to: '',
-  amount_min: '',
-  amount_max: '',
-  discipline_tag: 'all',
-  missing_flag: 'all',
-  verification_status: 'all',
-  personnel_binding: 'all' as 'all' | 'pending' | 'bound' | 'unassigned',
-  sort_by: 'updated_desc',
-});
-
-interface EditableSubItemRow {
-  sub_item_id: string | null;
-  discipline_tag: string;
-  title_or_summary: string;
-  amount_wan: string;
-  source_pages_text: string;
-  source_quote: string;
-}
-const subItemsModal = reactive<{
-  open: boolean;
-  entityId: string;
-  title: string;
-  loading: boolean;
-  saving: boolean;
-  rows: EditableSubItemRow[];
-}>({
-  open: false,
-  entityId: '',
-  title: '',
-  loading: false,
-  saving: false,
-  rows: [],
-});
-
-const personnelAlertUrgentCount = computed(() => {
-  const s = personnelAlerts.value?.summary;
-  if (!s) return 0;
-  return s.expired_certs + s.expiring_30 + s.expiring_60 + s.expiring_90 + s.ss_gap_count + s.ss_stale_count + s.ss_missing_count;
-});
-
-function entityIdForPerformanceBucket(bucket: { group_key: string | null; items: MaterialSummary[] }): string {
-  if (bucket.group_key) return `library-group-performance_contract-${bucket.group_key}`;
-  return `library-single-${bucket.items[0]?.material_id || ''}`;
-}
-
-async function openSubItemsModal(entityId: string, title: string) {
-  if (!entityId) return;
-  subItemsModal.open = true;
-  subItemsModal.entityId = entityId;
-  subItemsModal.title = title;
-  subItemsModal.loading = true;
-  subItemsModal.rows = [];
-  try {
-    const resp = await api.getArchiveEntityPages(entityId, { page: 1, page_size: 20 });
-    entityPagesCache[entityId] = resp;
-    subItemsModal.rows = resp.sub_items.map((si) => ({
-      sub_item_id: si.sub_item_id,
-      discipline_tag: si.discipline_tag || '',
-      title_or_summary: si.title_or_summary || '',
-      amount_wan: si.amount_wan != null ? String(si.amount_wan) : '',
-      source_pages_text: (si.source_pages || []).join(','),
-      source_quote: si.source_quote || '',
-    }));
-  } catch (err) {
-    toast.error(err instanceof ApiError ? err.message : '加载综合合同分项失败。');
-    subItemsModal.open = false;
-  } finally {
-    subItemsModal.loading = false;
-  }
-}
-
-function addSubItemRow() {
-  subItemsModal.rows.push({
-    sub_item_id: null,
-    discipline_tag: '',
-    title_or_summary: '',
-    amount_wan: '',
-    source_pages_text: '',
-    source_quote: '',
-  });
-}
-
-function removeSubItemRow(index: number) {
-  subItemsModal.rows.splice(index, 1);
-}
-
-function parsePageList(text: string): number[] {
-  const out: number[] = [];
-  for (const part of text.split(/[,，、\s]+/u)) {
-    const n = Number.parseInt(part.trim(), 10);
-    if (Number.isInteger(n) && n >= 1 && !out.includes(n)) out.push(n);
-  }
-  return out;
-}
-
-async function handleSaveSubItems() {
-  if (subItemsModal.saving || !subItemsModal.entityId) return;
-  let cleaned: Array<{
-    sub_item_id: string | null;
-    discipline_tag: string | null;
-    title_or_summary: string;
-    amount_wan: number | null;
-    source_pages: number[];
-    source_quote: string | null;
-  }>;
-  try {
-    cleaned = subItemsModal.rows
-      .map((row) => {
-        const summary = row.title_or_summary.trim();
-        if (!summary) return null;
-        const amtRaw = row.amount_wan.trim();
-        const amt = amtRaw === '' ? null : Number(amtRaw);
-        if (amt !== null && (!Number.isFinite(amt) || amt < 0)) {
-          throw new Error(`分项金额格式无效：${amtRaw}`);
-        }
-        return {
-          sub_item_id: row.sub_item_id || null,
-          discipline_tag: row.discipline_tag.trim() || null,
-          title_or_summary: summary,
-          amount_wan: amt,
-          source_pages: parsePageList(row.source_pages_text),
-          source_quote: row.source_quote.trim() || null,
-        };
-      })
-      .filter((x): x is NonNullable<typeof x> => x !== null);
-  } catch (err) {
-    toast.error(err instanceof Error ? err.message : '分项格式有误。');
-    return;
-  }
-
-  subItemsModal.saving = true;
-  try {
-    const res = await api.replaceArchiveEntitySubItems(subItemsModal.entityId, cleaned);
-    if (entityPagesCache[subItemsModal.entityId]) {
-      entityPagesCache[subItemsModal.entityId] = {
-        ...entityPagesCache[subItemsModal.entityId]!,
-        sub_items: res.sub_items,
-      };
-    }
-    toast.success(`已保存 ${res.count} 条综合合同分项并同步多粒度检索向量。`);
-    subItemsModal.open = false;
-  } catch (err) {
-    toast.error(err instanceof Error ? err.message : '保存综合合同分项失败。');
-  } finally {
-    subItemsModal.saving = false;
-  }
-}
-
-function focusPersonFromAlert(personName: string, materialId: string | null) {
-  if (materialId) {
-    openDetail(materialId);
-    return;
-  }
-  activeTab.value = 'materials';
-  filterCategory.value = 'personnel_social_security';
-  filterStatus.value = 'active';
-  searchText.value = personName;
-  debouncedSearch.value = personName;
-  showHealthDrawer.value = false;
-}
-const MISSING_FLAG_LABELS: Record<string, string> = {
-  expired: '已过期',
-  contract_stamp: '缺签章',
-  acceptance: '缺验收',
-  invoice: '缺发票',
-  amount_wan: '缺金额',
-  signed_year: '缺年份',
-  client_name: '缺业主',
-  social_security: '缺社保',
-  labor_contract: '缺劳动合同',
-  person_name: '缺姓名',
-  valid_through: '缺效期',
-};
-// Collapsed by default to keep initial scan calm and avoid eager full-library thumbnail loading.
-const expandedGroups = reactive<Record<string, boolean>>({});
-
-// Batch selection state (shown only on demand)
-const batchMode = ref(false);
-const selectedIds = ref<string[]>([]);
-const batchUpdating = ref(false);
-const showBatchBar = computed(() => isSuperadmin.value && (batchMode.value || selectedIds.value.length > 0));
-
 const previewTarget = ref<MaterialPreview | null>(null);
 const detailId = ref<string | null>(null);
 
 // Rename group modal
-const renameTarget = ref<MaterialGroupBucket | null>(null);
+const renameTarget = ref<{ category: MaterialCategory; group_key: string; title: string; page_count: number } | null>(null);
 const renameTitle = ref('');
 const renameError = ref('');
 const renamingGroup = ref(false);
 
 // Personnel package status modal
-const personnelStatusTarget = ref<MaterialGroupBucket | null>(null);
+const personnelStatusTarget = ref<{ group_key: string; title: string; page_count: number } | null>(null);
 const personnelStatusForm = reactive({
   employment_status: 'unknown',
   dispatch_status: 'unknown',
@@ -340,6 +216,7 @@ const uploading = ref(false);
 const uploadProgressText = ref('');
 const uploadError = ref('');
 const uploadGroupPreset = ref<string>('__new__');
+const uploadCollapseKeys = ref<string[]>([]);
 const uploadForm = reactive({
   name: '',
   category: 'business_license' as MaterialCategory,
@@ -383,10 +260,37 @@ const dispatchFilterOptions = [
   ...PERSONNEL_STATUS_OPTIONS.dispatch_status,
 ];
 
+const verificationFilterOptions = [
+  { value: 'all', label: '全部识别状态' },
+  { value: 'unrecognized', label: '未识别' },
+  { value: 'needs_review', label: '需核对' },
+  { value: 'ai_extracted_clean', label: 'AI 已识别' },
+  { value: 'human_verified', label: '已核定' },
+];
+
+const sortByOptions = [
+  { value: 'updated_desc', label: '最近更新' },
+  { value: 'needs_review_first', label: '需核对优先' },
+  { value: 'amount_desc', label: '金额从高到低' },
+  { value: 'year_desc', label: '年份最新' },
+  { value: 'year_asc', label: '年份最早' },
+  { value: 'title_asc', label: '名称排序' },
+];
+
+const missingFlagFilterOptions = [
+  { value: 'all', label: '全部齐备度' },
+  { value: '__any__', label: '仅看有缺件' },
+  { value: 'contract_stamp', label: '缺签章' },
+  { value: 'invoice', label: '缺发票' },
+  { value: 'acceptance', label: '缺验收' },
+  { value: 'amount_wan', label: '缺金额' },
+  { value: 'client_name', label: '缺业主' },
+  { value: 'expired', label: '已过期' },
+];
+
 const viewModeOptions = [
-  { value: 'grouped', label: '按套包' },
-  { value: 'table', label: '按单文件' },
-  { value: 'entities', label: '台账清单' },
+  { value: 'packages', label: '按套包' },
+  { value: 'files', label: '按单文件' },
 ];
 
 const PROFILE_SECTIONS: Array<{ key: 'identity' | 'contact' | 'banking'; title: string }> = [
@@ -395,38 +299,15 @@ const PROFILE_SECTIONS: Array<{ key: 'identity' | 'contact' | 'banking'; title: 
   { key: 'banking', title: '基本存款账户与开票信息' },
 ];
 
-interface MaterialGroupBucket {
-  compositeKey: string;
-  category: MaterialCategory;
-  group_key: string;
-  group_title: string;
-  items: MaterialSummary[];
-  mergedFacts: Record<string, StructuredFactValue>;
-  activeCount: number;
-  pendingCount: number;
-  inactiveCount: number;
-  expiringCount: number;
-  certSummary: string;
-  earliestValidThrough: string | null;
-  verificationStatus: string;
-  reviewReason: string;
-  fourStatus: { key: 'human_verified' | 'needs_review' | 'ai_extracted' | 'unrecognized'; label: string; tone: string };
-  needsReview: boolean;
-  flags: {
-    stamp: boolean;
-    invoice: boolean;
-    acceptance: boolean;
-    social: boolean;
-    labor: boolean;
-  };
-}
+const AUXILIARY_PAGE_ROLE_SET = new Set(['目录页', '技术规范/附件', '通用/专用条款', '空白/无字页']);
 
 function shortCategoryLabel(cat: MaterialCategory): string {
   return SHORT_CATEGORY_LABELS[cat] || categoryLabel(cat);
 }
 
 function isImageFormat(fmt: string): boolean {
-  return fmt === 'png' || fmt === 'jpeg' || fmt === 'jpg';
+  const f = (fmt || '').toLowerCase();
+  return f === 'png' || f === 'jpeg' || f === 'jpg';
 }
 
 function isExpiringOrExpired(item: MaterialSummary): boolean {
@@ -437,35 +318,218 @@ function thumbUrl(item: MaterialSummary): string {
   return api.materialFileUrl(item.material_id, { version: item.version, thumb: true });
 }
 
-function toggleExpand(compositeKey: string) {
-  expandedGroups[compositeKey] = !expandedGroups[compositeKey];
+function entityHasFlag(ent: ArchiveEntitySummary, bit: number): boolean {
+  return Boolean((ent.evidence_flags_mask || 0) & bit);
 }
 
-const existingGroups = computed(() => {
-  const map = new Map<string, { category: MaterialCategory; group_key: string; group_title: string; count: number }>();
-  for (const item of materials.value) {
-    if (!item.group_key || item.status === 'inactive') continue;
-    const composite = `${item.category}::${item.group_key}`;
-    const existing = map.get(composite);
-    if (existing) {
-      existing.count += 1;
-      if (!existing.group_title && item.group_title) existing.group_title = item.group_title;
-    } else {
-      map.set(composite, {
-        category: item.category,
-        group_key: item.group_key,
-        group_title: item.group_title || item.group_key,
-        count: 1,
-      });
-    }
+function entityReviewReason(ent: ArchiveEntitySummary): string {
+  return extractArchiveReviewReason(ent.structured_facts, ent.verification_status, ent.category, {
+    client_name: ent.client_name,
+    amount_wan: ent.amount_wan,
+    sign_year: ent.sign_year,
+  });
+}
+
+function entityFourStatus(ent: ArchiveEntitySummary) {
+  return resolveArchiveFourStatus(ent.verification_status, entityReviewReason(ent));
+}
+
+function entityNeedsReview(ent: ArchiveEntitySummary): boolean {
+  return Boolean(entityReviewReason(ent));
+}
+
+function personnelStatusTag(facts: Record<string, StructuredFactValue>): { label: string; tone: string } {
+  const emp = String(facts.employment_status || 'unknown');
+  const disp = String(facts.dispatch_status || 'unknown');
+  if (emp === 'resigned') return { label: '已离职', tone: 'muted' };
+  const empPrefix = emp === 'retired_rehire' ? '返聘 · ' : emp === 'active' ? '在职 · ' : '';
+  if (disp === 'available') return { label: `${empPrefix}可拟派`, tone: 'success' };
+  if (disp === 'assigned') return { label: `${empPrefix}在建占用`, tone: 'warning' };
+  if (disp === 'restricted') return { label: `${empPrefix}暂不可派`, tone: 'danger' };
+  if (emp === 'active') return { label: '在职 · 可派待维护', tone: 'muted' };
+  if (emp === 'retired_rehire') return { label: '退休返聘', tone: 'info' };
+  return { label: '状态待维护', tone: 'muted' };
+}
+
+function personnelCertSummary(ent: ArchiveEntitySummary): string {
+  const f = ent.structured_facts || {};
+  const tokens: string[] = [];
+  const pushUnique = (val: unknown) => {
+    const t = typeof val === 'string' ? val.trim() : '';
+    if (t && !tokens.includes(t)) tokens.push(t);
+  };
+  const regName = typeof f.registered_cert_name === 'string' ? f.registered_cert_name.trim() : '';
+  const regMajor = typeof f.registered_major === 'string' ? f.registered_major.trim() : '';
+  if (regName) pushUnique(regMajor ? `${regName}（${regMajor}）` : regName);
+  const titleLevel = typeof f.title_level === 'string' ? f.title_level.trim() : '';
+  const titleMajor = typeof f.title_major === 'string' ? f.title_major.trim() : '';
+  if (titleLevel) pushUnique(titleMajor ? `${titleLevel}·${titleMajor}` : titleLevel);
+  pushUnique(f.cp_level);
+  const certName = typeof f.certificate_name === 'string' ? f.certificate_name.trim() : '';
+  const certLevel = typeof f.certificate_level === 'string' ? f.certificate_level.trim() : '';
+  if (certName) pushUnique(certLevel ? `${certName}（${certLevel}）` : certName);
+  if (!tokens.length) pushUnique(f.role_title);
+  if (!tokens.length && ent.discipline_tags?.length) {
+    for (const tag of ent.discipline_tags.slice(0, 2)) pushUnique(tag);
   }
-  return Array.from(map.values()).sort((a, b) => a.group_title.localeCompare(b.group_title, 'zh-CN'));
+  return tokens.slice(0, 3).join(' · ') || '待补证书信息';
+}
+
+function conciseEntityMeta(ent: ArchiveEntitySummary): string[] {
+  const f = ent.structured_facts || {};
+  const titleNorm = (ent.title || '').replace(/\s+/g, '').toLowerCase();
+  const isRedundant = (text: string): boolean => {
+    const t = text.replace(/\s+/g, '').toLowerCase();
+    if (!t) return true;
+    return titleNorm === t || (t.length >= 4 && titleNorm.includes(t));
+  };
+  const out: string[] = [];
+  const pushClean = (val: unknown, prefix = '') => {
+    if (val === null || val === undefined || val === '' || typeof val === 'boolean') return;
+    const raw = Array.isArray(val) ? val.join('、') : String(val).trim();
+    if (!raw || isRedundant(raw)) return;
+    const full = prefix ? `${prefix}${raw}` : raw;
+    if (!out.includes(full)) out.push(full);
+  };
+
+  if (ent.category === 'performance_contract') {
+    if (ent.client_name) out.push(ent.client_name);
+    if (ent.sign_year) out.push(`${ent.sign_year} 年`);
+    if (ent.amount_wan != null) out.push(`${ent.amount_wan} 万元`);
+    const pm = typeof f.project_manager_name === 'string' ? f.project_manager_name.trim() : '';
+    if (pm) out.push(`PM：${pm}`);
+    return out.slice(0, 4);
+  }
+  if (ent.category === 'personnel_social_security') {
+    const cert = personnelCertSummary(ent);
+    if (cert && cert !== '待补证书信息') out.push(cert);
+    if (f.current_project) out.push(`占用：${f.current_project}`);
+    if (f.available_after) out.push(`预计释放 ${f.available_after}`);
+    return out.slice(0, 3);
+  }
+  if (ent.category === 'financial_audit') {
+    if (f.audit_year && !titleNorm.includes(String(f.audit_year))) out.push(`${f.audit_year} 年度`);
+    pushClean(f.audit_firm);
+    return out.slice(0, 3);
+  }
+  if (ent.category === 'business_license') {
+    pushClean(f.certificate_no, '信用代码：');
+    pushClean(f.issuing_authority);
+    if (ent.valid_through) out.push(`效期至 ${ent.valid_through}`);
+    return out.slice(0, 3);
+  }
+  if (ent.category === 'qualification_certificate') {
+    pushClean(f.certificate_level);
+    pushClean(f.certificate_no, '证号：');
+    pushClean(f.issuing_authority);
+    if (ent.valid_through) out.push(`效期至 ${ent.valid_through}`);
+    return out.slice(0, 3);
+  }
+  const hidden = new Set([
+    'source_bid_label',
+    'certificate_name',
+    'page_role',
+    'remarks',
+    'employment_status',
+    'dispatch_status',
+    'has_contract_stamp',
+    'has_invoice',
+    'has_award_notice',
+    'has_acceptance',
+    'has_social_security',
+    'has_labor_contract',
+  ]);
+  for (const pill of formatStructuredFactPills(f)) {
+    if (hidden.has(pill.key)) continue;
+    const rawVal = f[pill.key];
+    if (typeof rawVal === 'string' && isRedundant(rawVal)) continue;
+    out.push(pill.text);
+    if (out.length >= 2) break;
+  }
+  if (ent.valid_through) out.push(`效期至 ${ent.valid_through}`);
+  return out.slice(0, 3);
+}
+
+// Health & counters
+const statusStats = computed(() => {
+  if (health.value) return health.value.counts;
+  return {
+    total: materials.value.length,
+    active: materials.value.filter((m) => m.status === 'active').length,
+    pending_review: materials.value.filter((m) => m.status === 'pending_review').length,
+    inactive: materials.value.filter((m) => m.status === 'inactive').length,
+    groups: facets.value?.totals.total ?? 0,
+    expired_active: 0,
+    expiring_30d_active: 0,
+  };
 });
 
-const matchingCategoryGroups = computed(() =>
-  existingGroups.value.filter((g) => g.category === uploadForm.category),
+const activePackCount = computed(() => facets.value?.totals.active ?? statusStats.value.groups);
+
+const expiringCount = computed(() => statusStats.value.expired_active + statusStats.value.expiring_30d_active);
+
+const healthAttentionCount = computed(() => {
+  const warnChecks = (health.value?.readiness_checks || []).filter((c) => c.status !== 'ok').length;
+  return expiringCount.value + (statusStats.value.pending_review > 0 ? 1 : 0) + (expiringCount.value === 0 ? warnChecks : 0);
+});
+
+const healthPillLabel = computed(() => {
+  if (expiringCount.value > 0) return `${expiringCount.value} 项效期预警`;
+  const warnChecks = (health.value?.readiness_checks || []).filter((c) => c.status !== 'ok').length;
+  if (warnChecks > 0) return `${warnChecks} 项待补齐`;
+  return '档案齐备';
+});
+
+const personnelAlertUrgentCount = computed(() => {
+  const s = personnelAlerts.value?.summary;
+  if (!s) return 0;
+  return s.expired_certs + s.expiring_30 + s.expiring_60 + s.expiring_90 + s.ss_gap_count + s.ss_stale_count + s.ss_missing_count;
+});
+
+function facetCountForBucket(
+  bucket: { total: number; active: number; pending_review: number; inactive: number } | undefined,
+): number {
+  if (!bucket) return 0;
+  if (filterStatus.value === 'active') return bucket.active;
+  if (filterStatus.value === 'pending_review') return bucket.pending_review;
+  if (filterStatus.value === 'inactive') return bucket.inactive;
+  return bucket.total;
+}
+
+const statusScopedMaterials = computed(() =>
+  materials.value.filter((item) => {
+    if (filterStatus.value === 'expiring') return isExpiringOrExpired(item);
+    if (filterStatus.value !== 'all') return item.status === filterStatus.value;
+    return true;
+  }),
 );
 
+const totalDisplayCount = computed(() => {
+  if (viewMode.value === 'files' && materialsLoaded.value) {
+    return statusScopedMaterials.value.length;
+  }
+  return facetCountForBucket(facets.value?.totals);
+});
+
+const categoryDisplayCounts = computed(() => {
+  const counts: Record<string, number> = {};
+  if (viewMode.value === 'files' && materialsLoaded.value) {
+    for (const m of statusScopedMaterials.value) {
+      counts[m.category] = (counts[m.category] || 0) + 1;
+    }
+    return counts;
+  }
+  for (const cat of MATERIAL_CATEGORIES) {
+    counts[cat.value] = facetCountForBucket(facets.value?.by_category[cat.value]);
+  }
+  return counts;
+});
+
+function categoryDisplayCount(category: MaterialCategory): number {
+  return categoryDisplayCounts.value[category] || 0;
+}
+
+// Flat single-file filtering
 const materialSearchMeta = computed(() => {
   const map = new Map<string, { facts: Record<string, StructuredFactValue>; blob: string }>();
   for (const item of materials.value) {
@@ -497,7 +561,7 @@ const filteredMaterials = computed(() => {
     const meta = metaMap.get(item.material_id);
     const facts = meta ? meta.facts : materialDisplayFacts(item);
     if (
-      showPersonnelFilters.value &&
+      isPersonnelCategory.value &&
       Object.entries(personnelFilters).some(
         ([key, value]) => value !== 'all' && (item.category !== 'personnel_social_security' || facts[key] !== value),
       )
@@ -509,379 +573,48 @@ const filteredMaterials = computed(() => {
   });
 });
 
-watch(
-  [filterCategory, filterStatus, debouncedSearch, viewMode, () => personnelFilters.employment_status, () => personnelFilters.dispatch_status],
-  () => {
-    visibleTableCount.value = TABLE_PAGE_SIZE;
-    visibleGroupCount.value = GROUP_PAGE_SIZE;
-  },
-);
-
 const visibleTableMaterials = computed(() => filteredMaterials.value.slice(0, visibleTableCount.value));
 const remainingTableMaterials = computed(() => Math.max(0, filteredMaterials.value.length - visibleTableCount.value));
 
-function computeCertSummary(items: MaterialSummary[], merged: Record<string, StructuredFactValue>): string {
-  const tokens: string[] = [];
-  const pushUnique = (val: string) => {
-    const t = val.trim();
-    if (t && !tokens.includes(t)) tokens.push(t);
-  };
-  for (const item of items) {
-    const f = item.structured_facts || {};
-    const cname = typeof f.certificate_name === 'string' ? f.certificate_name : '';
-    const major = typeof f.registered_major === 'string' ? f.registered_major : '';
-    const level = typeof f.certificate_level === 'string' ? f.certificate_level : '';
-    if (cname) pushUnique(major ? `${cname}（${major}）` : cname);
-    else if (major) pushUnique(major);
-    if (level && !tokens.some((x) => x.includes(level))) pushUnique(level);
-  }
-  if (!tokens.length && typeof merged.role_title === 'string') {
-    pushUnique(merged.role_title);
-  }
-  if (!tokens.length) {
-    for (const item of items) {
-      const hint = String(item.structured_facts?.page_role || item.name || '').trim();
-      if (hint && hint.length <= 24) pushUnique(hint);
-      if (tokens.length >= 2) break;
-    }
-  }
-  return tokens.slice(0, 3).join(' · ') || '待补证书信息';
-}
-
-const groupedViewData = computed(() => {
-  const groupMap = new Map<string, MaterialGroupBucket>();
-  const standalone: MaterialSummary[] = [];
-  for (const item of filteredMaterials.value) {
-    if (!item.group_key) {
-      standalone.push(item);
-      continue;
-    }
-    const compositeKey = `${item.category}::${item.group_key}`;
-    let bucket = groupMap.get(compositeKey);
-    if (!bucket) {
-      bucket = {
-        compositeKey,
+// Existing groups for Upload Modal dropdown
+const existingGroups = computed(() => {
+  const map = new Map<string, { category: MaterialCategory; group_key: string; group_title: string; count: number }>();
+  for (const item of materials.value) {
+    if (!item.group_key || item.status === 'inactive') continue;
+    const composite = `${item.category}::${item.group_key}`;
+    const existing = map.get(composite);
+    if (existing) {
+      existing.count += 1;
+      if (!existing.group_title && item.group_title) existing.group_title = item.group_title;
+    } else {
+      map.set(composite, {
         category: item.category,
         group_key: item.group_key,
-        group_title: item.group_title || item.name,
-        items: [],
-        mergedFacts: {},
-        activeCount: 0,
-        pendingCount: 0,
-        inactiveCount: 0,
-        expiringCount: 0,
-        certSummary: '',
-        earliestValidThrough: null,
-        verificationStatus: 'scanned_raw',
-        reviewReason: '',
-        fourStatus: { key: 'unrecognized', label: '未识别', tone: 'muted' },
-        needsReview: false,
-        flags: { stamp: false, invoice: false, acceptance: false, social: false, labor: false },
-      };
-      groupMap.set(compositeKey, bucket);
-    }
-    bucket.items.push(item);
-    if (item.group_title && bucket.group_title === bucket.group_key) {
-      bucket.group_title = item.group_title;
-    }
-    const sf = item.structured_facts || {};
-    for (const [fk, fv] of Object.entries(sf)) {
-      if (fk === 'page_role') continue;
-      if (bucket.mergedFacts[fk] === undefined && fv !== '' && fv !== false) {
-        bucket.mergedFacts[fk] = fv;
-      }
-    }
-    const hint = `${String(sf.page_role || '')} ${item.name} ${item.filename}`;
-    if (sf.has_contract_stamp === true || /签章|盖章|签署/.test(hint)) bucket.flags.stamp = true;
-    if (sf.has_invoice === true || /发票/.test(hint)) bucket.flags.invoice = true;
-    if (sf.has_acceptance === true || /验收|交工|竣工/.test(hint)) bucket.flags.acceptance = true;
-    if (sf.has_social_security === true || Boolean(sf.social_security_period) || /社保|养老|缴费/.test(hint)) {
-      bucket.flags.social = true;
-    }
-    if (sf.has_labor_contract === true || /劳动合同|聘用/.test(hint)) bucket.flags.labor = true;
-
-    if (item.status === 'active') bucket.activeCount += 1;
-    else if (item.status === 'pending_review') bucket.pendingCount += 1;
-    else bucket.inactiveCount += 1;
-    if (isExpiringOrExpired(item)) bucket.expiringCount += 1;
-    if (item.valid_through && (!bucket.earliestValidThrough || item.valid_through < bucket.earliestValidThrough)) {
-      bucket.earliestValidThrough = item.valid_through;
+        group_title: item.group_title || item.group_key,
+        count: 1,
+      });
     }
   }
-  for (const bucket of groupMap.values()) {
-    const verSet = new Set(bucket.items.map((it) => it.verification_status).filter(Boolean));
-    if (verSet.has('human_verified')) bucket.verificationStatus = 'human_verified';
-    else if (verSet.has('ai_extracted')) bucket.verificationStatus = 'ai_extracted';
-    else if (verSet.has('auto_indexed')) bucket.verificationStatus = 'auto_indexed';
-    else if (verSet.has('pending_review')) bucket.verificationStatus = 'pending_review';
-    else bucket.verificationStatus = 'scanned_raw';
-    bucket.reviewReason = extractArchiveReviewReason(
-      bucket.mergedFacts,
-      bucket.verificationStatus,
-      bucket.category,
-    );
-    bucket.needsReview = Boolean(bucket.reviewReason);
-    bucket.fourStatus = resolveArchiveFourStatus(bucket.verificationStatus, bucket.reviewReason);
-
-    if (bucket.category === 'personnel_social_security') {
-      const facts = materialDisplayFacts(bucket.items.find((item) => item.status === 'active') ?? bucket.items[0]);
-      for (const key of PERSONNEL_FACT_KEYS) {
-        delete bucket.mergedFacts[key];
-        if (facts[key] != null) bucket.mergedFacts[key] = facts[key];
-      }
-      bucket.certSummary = computeCertSummary(bucket.items, bucket.mergedFacts);
+  for (const ent of entityItems.value) {
+    if (!ent.group_key || ent.status === 'inactive') continue;
+    const composite = `${ent.category}::${ent.group_key}`;
+    if (!map.has(composite)) {
+      map.set(composite, {
+        category: ent.category,
+        group_key: ent.group_key,
+        group_title: ent.title || ent.group_key,
+        count: ent.page_count,
+      });
     }
   }
-  const allGroups = Array.from(groupMap.values());
-  let groups = allGroups;
-  if (filterVerificationStatus.value !== 'all') {
-    groups = groups.filter((g) => g.fourStatus.key === filterVerificationStatus.value);
-  }
-  const numAmount = (g: MaterialGroupBucket) => {
-    const raw = g.mergedFacts.contract_amount_wan;
-    const n = raw === null || raw === undefined || raw === '' ? -1 : Number(raw);
-    return Number.isFinite(n) ? n : -1;
-  };
-  const numYear = (g: MaterialGroupBucket) => {
-    const raw = g.mergedFacts.signed_year;
-    const n = raw === null || raw === undefined || raw === '' ? -1 : Number(raw);
-    return Number.isFinite(n) ? n : -1;
-  };
-  if (groupedSortBy.value === 'amount_desc') {
-    groups = [...groups].sort((a, b) => numAmount(b) - numAmount(a) || a.group_title.localeCompare(b.group_title, 'zh-CN'));
-  } else if (groupedSortBy.value === 'year_desc') {
-    groups = [...groups].sort((a, b) => numYear(b) - numYear(a) || numAmount(b) - numAmount(a));
-  } else if (groupedSortBy.value === 'needs_review_first') {
-    groups = [...groups].sort(
-      (a, b) => Number(b.needsReview) - Number(a.needsReview) || numAmount(b) - numAmount(a),
-    );
-  }
-  return {
-    allGroups,
-    groups,
-    standalone,
-  };
+  return Array.from(map.values()).sort((a, b) => a.group_title.localeCompare(b.group_title, 'zh-CN'));
 });
 
-const allExpanded = computed(() => {
-  const groups = visibleGroups.value;
-  return groups.length > 0 && groups.every((g) => Boolean(expandedGroups[g.compositeKey]));
-});
-
-function toggleExpandAll() {
-  const next = !allExpanded.value;
-  for (const g of visibleGroups.value) {
-    expandedGroups[g.compositeKey] = next;
-  }
-}
-
-const statusStats = computed(() => {
-  if (health.value) return health.value.counts;
-  return {
-    total: materials.value.length,
-    active: materials.value.filter((m) => m.status === 'active').length,
-    pending_review: materials.value.filter((m) => m.status === 'pending_review').length,
-    inactive: materials.value.filter((m) => m.status === 'inactive').length,
-    groups: existingGroups.value.length,
-    expired_active: 0,
-    expiring_30d_active: 0,
-  };
-});
-
-const statusScopedMaterials = computed(() =>
-  materials.value.filter((item) => {
-    if (filterStatus.value === 'expiring') return isExpiringOrExpired(item);
-    if (filterStatus.value !== 'all') return item.status === filterStatus.value;
-    return true;
-  }),
+const matchingCategoryGroups = computed(() =>
+  existingGroups.value.filter((g) => g.category === uploadForm.category),
 );
 
-function countPacks(list: MaterialSummary[], category?: MaterialCategory): number {
-  const seen = new Set<string>();
-  let standaloneCount = 0;
-  for (const m of list) {
-    if (category && m.category !== category) continue;
-    if (m.group_key) seen.add(`${m.category}::${m.group_key}`);
-    else standaloneCount += 1;
-  }
-  return seen.size + standaloneCount;
-}
-
-const activePackCount = computed(() => {
-  if (facets.value && (viewMode.value === 'entities' || !materials.value.length)) {
-    return facets.value.totals.active;
-  }
-  return countPacks(materials.value.filter((m) => m.status === 'active'));
-});
-
-function facetCountForBucket(
-  bucket: { total: number; active: number; pending_review: number; inactive: number } | undefined,
-): number {
-  if (!bucket) return 0;
-  if (filterStatus.value === 'active') return bucket.active;
-  if (filterStatus.value === 'pending_review') return bucket.pending_review;
-  if (filterStatus.value === 'inactive') return bucket.inactive;
-  return bucket.total;
-}
-
-const categoryPackCounts = computed(() => {
-  const counts: Record<string, number> = {};
-  if (facets.value && (viewMode.value === 'entities' || !materials.value.length)) {
-    for (const cat of MATERIAL_CATEGORIES) {
-      counts[cat.value] = facetCountForBucket(facets.value.by_category[cat.value]);
-    }
-    return counts;
-  }
-  const scoped = statusScopedMaterials.value;
-  for (const cat of MATERIAL_CATEGORIES) {
-    counts[cat.value] = countPacks(scoped, cat.value);
-  }
-  return counts;
-});
-
-function categoryPackCount(category: MaterialCategory): number {
-  return categoryPackCounts.value[category] || 0;
-}
-
-const categoryDisplayCounts = computed(() => {
-  if (viewMode.value === 'grouped' || viewMode.value === 'entities') return categoryPackCounts.value;
-  const counts: Record<string, number> = {};
-  for (const m of statusScopedMaterials.value) {
-    counts[m.category] = (counts[m.category] || 0) + 1;
-  }
-  return counts;
-});
-
-function categoryDisplayCount(category: MaterialCategory): number {
-  return categoryDisplayCounts.value[category] || 0;
-}
-
-const totalPackCount = computed(() => {
-  if (facets.value && (viewMode.value === 'entities' || !materials.value.length)) {
-    return facetCountForBucket(facets.value.totals);
-  }
-  return countPacks(statusScopedMaterials.value);
-});
-const visibleGroups = computed(() => groupedViewData.value.groups.slice(0, visibleGroupCount.value));
-const remainingGroups = computed(() => Math.max(0, groupedViewData.value.groups.length - visibleGroupCount.value));
-const selectedIdSet = computed(() => new Set(selectedIds.value));
-
-const verificationFilterOptions = [
-  { value: 'all', label: '全部识别状态' },
-  { value: 'scanned_raw', label: '未识别' },
-  { value: 'ai_extracted', label: 'AI 已识别' },
-  { value: 'pending_review', label: '需核对' },
-  { value: 'human_verified', label: '已核定' },
-];
-const groupedVerificationFilterOptions = [
-  { value: 'all', label: '全部识别状态' },
-  { value: 'unrecognized', label: '未识别' },
-  { value: 'ai_extracted', label: 'AI 已识别' },
-  { value: 'needs_review', label: '需核对' },
-  { value: 'human_verified', label: '已核定' },
-];
-const groupedSortOptions = [
-  { value: 'default', label: '默认排序' },
-  { value: 'amount_desc', label: '金额从高到低' },
-  { value: 'year_desc', label: '年份最新' },
-  { value: 'needs_review_first', label: '需核对优先' },
-];
-
-const selectedContractIdSet = computed(() => new Set(selectedContractIds.value));
-
-const visibleContractChoices = computed<Array<{ entityId: string; verificationStatus: string }>>(() => {
-  if (viewMode.value === 'entities') {
-    return entityItems.value
-      .filter((e) => e.category === 'performance_contract')
-      .map((e) => ({ entityId: e.entity_id, verificationStatus: e.verification_status }));
-  }
-  if (viewMode.value === 'grouped') {
-    return visibleGroups.value
-      .filter((g) => g.category === 'performance_contract')
-      .map((g) => ({ entityId: entityIdForPerformanceBucket(g), verificationStatus: g.verificationStatus }));
-  }
-  return [];
-});
-
-const unrecognizedVisibleContractIds = computed(() =>
-  visibleContractChoices.value
-    .filter((c) => c.verificationStatus !== 'ai_extracted' && c.verificationStatus !== 'human_verified')
-    .map((c) => c.entityId),
-);
-
-const allVisibleContractsSelected = computed(() => {
-  const list = visibleContractChoices.value;
-  return list.length > 0 && list.every((c) => selectedContractIdSet.value.has(c.entityId));
-});
-
-function toggleContractSelect(entityId: string) {
-  if (selectedContractIdSet.value.has(entityId)) {
-    selectedContractIds.value = selectedContractIds.value.filter((id) => id !== entityId);
-  } else {
-    selectedContractIds.value = [...selectedContractIds.value, entityId];
-  }
-}
-
-function toggleSelectAllVisibleContracts() {
-  const visibleIds = visibleContractChoices.value.map((c) => c.entityId);
-  if (!visibleIds.length) return;
-  if (allVisibleContractsSelected.value) {
-    const drop = new Set(visibleIds);
-    selectedContractIds.value = selectedContractIds.value.filter((id) => !drop.has(id));
-  } else {
-    const merged = new Set(selectedContractIds.value);
-    for (const id of visibleIds) merged.add(id);
-    selectedContractIds.value = Array.from(merged);
-  }
-}
-
-function selectUnrecognizedContracts() {
-  selectedContractIds.value = [...unrecognizedVisibleContractIds.value];
-}
-
-function openBatchEnrichSelected() {
-  if (!selectedContractIds.value.length) return;
-  batchEnrichPreset.value = {
-    entityIds: [...selectedContractIds.value],
-    title: `已选 ${selectedContractIds.value.length} 份合同`,
-  };
-  showBatchEnrichModal.value = true;
-}
-
-function entityReviewReason(ent: ArchiveEntitySummary): string {
-  return extractArchiveReviewReason(ent.structured_facts, ent.verification_status, ent.category, {
-    client_name: ent.client_name,
-    amount_wan: ent.amount_wan,
-    sign_year: ent.sign_year,
-  });
-}
-
-function entityFourStatus(ent: ArchiveEntitySummary) {
-  return resolveArchiveFourStatus(ent.verification_status, entityReviewReason(ent));
-}
-
-function entityNeedsReview(ent: ArchiveEntitySummary): boolean {
-  return Boolean(entityReviewReason(ent));
-}
-
-function toFastReviewItemFromBucket(bucket: MaterialGroupBucket): FastReviewQueueItem {
-  const rawAmt = bucket.mergedFacts.contract_amount_wan;
-  const rawYr = bucket.mergedFacts.signed_year;
-  return {
-    entity_id: entityIdForPerformanceBucket(bucket),
-    category: bucket.category,
-    title: bucket.group_title,
-    status: bucket.activeCount > 0 ? 'active' : bucket.pendingCount > 0 ? 'pending_review' : 'inactive',
-    verification_status: bucket.verificationStatus,
-    contract_code: typeof bucket.mergedFacts.contract_code === 'string' ? bucket.mergedFacts.contract_code : null,
-    client_name: typeof bucket.mergedFacts.client_name === 'string' ? bucket.mergedFacts.client_name : null,
-    sign_year: rawYr != null && rawYr !== '' ? Number(rawYr) : null,
-    amount_wan: rawAmt != null && rawAmt !== '' ? Number(rawAmt) : null,
-    structured_facts: bucket.mergedFacts,
-    review_reason: bucket.reviewReason,
-  };
-}
-
+// Fast review queue & mutually-exclusive contract status lists (current page)
 function toFastReviewItemFromEntity(ent: ArchiveEntitySummary): FastReviewQueueItem {
   return {
     entity_id: ent.entity_id,
@@ -898,203 +631,185 @@ function toFastReviewItemFromEntity(ent: ArchiveEntitySummary): FastReviewQueueI
   };
 }
 
-const needsReviewContracts = computed<FastReviewQueueItem[]>(() => {
-  const list: FastReviewQueueItem[] =
-    viewMode.value === 'entities'
-      ? entityItems.value
-          .filter((e) => e.category === 'performance_contract' && entityNeedsReview(e))
-          .map(toFastReviewItemFromEntity)
-      : groupedViewData.value.allGroups
-          .filter((g) => g.category === 'performance_contract' && g.needsReview)
-          .map(toFastReviewItemFromBucket);
-  return list.sort((a, b) => (b.amount_wan ?? -1) - (a.amount_wan ?? -1));
-});
+const needsReviewContracts = computed<FastReviewQueueItem[]>(() =>
+  entityItems.value
+    .filter((e) => e.category === 'performance_contract' && entityFourStatus(e).key === 'needs_review')
+    .map(toFastReviewItemFromEntity)
+    .sort((a, b) => (b.amount_wan ?? -1) - (a.amount_wan ?? -1)),
+);
 
-function openFastReviewQueue(items: FastReviewQueueItem[], initialIndex = 0) {
-  if (!items.length) return;
-  fastReviewModal.queue = items;
-  fastReviewModal.initialIndex = Math.max(0, Math.min(initialIndex, items.length - 1));
-  fastReviewModal.open = true;
+const strictlyUnrecognizedContractIds = computed(() =>
+  entityItems.value
+    .filter((e) => e.category === 'performance_contract' && entityFourStatus(e).key === 'unrecognized')
+    .map((e) => e.entity_id),
+);
+
+const needsReviewContractIds = computed(() => needsReviewContracts.value.map((x) => x.entity_id));
+
+// Unified batch selection computed helpers
+const selectedEntityIdSet = computed(() => new Set(selectedEntityIds.value));
+const selectedEntities = computed(() => entityItems.value.filter((e) => selectedEntityIdSet.value.has(e.entity_id)));
+const selectedContractEntityIds = computed(() =>
+  selectedEntities.value.filter((e) => e.category === 'performance_contract').map((e) => e.entity_id),
+);
+const allPageEntitiesSelected = computed(
+  () => entityItems.value.length > 0 && entityItems.value.every((e) => selectedEntityIdSet.value.has(e.entity_id)),
+);
+
+const selectedMaterialIdSet = computed(() => new Set(selectedMaterialIds.value));
+const selectedMaterials = computed(() => materials.value.filter((m) => selectedMaterialIdSet.value.has(m.material_id)));
+const allFilteredMaterialsSelected = computed(
+  () => filteredMaterials.value.length > 0 && filteredMaterials.value.every((m) => selectedMaterialIdSet.value.has(m.material_id)),
+);
+
+function enterBatchMode() {
+  batchMode.value = true;
 }
 
-function openFastReviewForNeedsReview() {
-  openFastReviewQueue(needsReviewContracts.value, 0);
+function exitBatchMode() {
+  batchMode.value = false;
+  selectedEntityIds.value = [];
+  selectedMaterialIds.value = [];
 }
 
-function openFastReviewForSingleBucket(bucket: MaterialGroupBucket) {
-  const targetId = entityIdForPerformanceBucket(bucket);
-  if (bucket.needsReview && needsReviewContracts.value.some((x) => x.entity_id === targetId)) {
-    const idx = needsReviewContracts.value.findIndex((x) => x.entity_id === targetId);
-    openFastReviewQueue(needsReviewContracts.value, idx);
-    return;
+function toggleEntitySelect(entityId: string) {
+  if (selectedEntityIdSet.value.has(entityId)) {
+    selectedEntityIds.value = selectedEntityIds.value.filter((id) => id !== entityId);
+  } else {
+    selectedEntityIds.value = [...selectedEntityIds.value, entityId];
   }
-  const allContracts = visibleGroups.value
-    .filter((g) => g.category === 'performance_contract')
-    .map(toFastReviewItemFromBucket);
-  const idx = allContracts.findIndex((x) => x.entity_id === targetId);
-  openFastReviewQueue(allContracts.length ? allContracts : [toFastReviewItemFromBucket(bucket)], Math.max(0, idx));
 }
 
-function openFastReviewForSingleEntity(ent: ArchiveEntitySummary) {
-  if (entityNeedsReview(ent) && needsReviewContracts.value.some((x) => x.entity_id === ent.entity_id)) {
-    const idx = needsReviewContracts.value.findIndex((x) => x.entity_id === ent.entity_id);
-    openFastReviewQueue(needsReviewContracts.value, idx);
-    return;
+function toggleSelectAllPageEntities() {
+  const ids = entityItems.value.map((e) => e.entity_id);
+  if (!ids.length) return;
+  if (allPageEntitiesSelected.value) {
+    const drop = new Set(ids);
+    selectedEntityIds.value = selectedEntityIds.value.filter((id) => !drop.has(id));
+  } else {
+    const merged = new Set(selectedEntityIds.value);
+    for (const id of ids) merged.add(id);
+    selectedEntityIds.value = Array.from(merged);
   }
-  const allContracts = entityItems.value
-    .filter((e) => e.category === 'performance_contract')
-    .map(toFastReviewItemFromEntity);
-  const idx = allContracts.findIndex((x) => x.entity_id === ent.entity_id);
-  openFastReviewQueue(allContracts.length ? allContracts : [toFastReviewItemFromEntity(ent)], Math.max(0, idx));
 }
 
-function openFastReviewForSelected() {
-  const idSet = selectedContractIdSet.value;
-  if (!idSet.size) return;
-  const items: FastReviewQueueItem[] =
-    viewMode.value === 'entities'
-      ? entityItems.value.filter((e) => idSet.has(e.entity_id)).map(toFastReviewItemFromEntity)
-      : groupedViewData.value.allGroups
-          .filter((g) => g.category === 'performance_contract' && idSet.has(entityIdForPerformanceBucket(g)))
-          .map(toFastReviewItemFromBucket);
-  items.sort((a, b) => (b.amount_wan ?? -1) - (a.amount_wan ?? -1));
-  openFastReviewQueue(items, 0);
+function toggleMaterialSelect(materialId: string) {
+  if (selectedMaterialIdSet.value.has(materialId)) {
+    selectedMaterialIds.value = selectedMaterialIds.value.filter((id) => id !== materialId);
+  } else {
+    selectedMaterialIds.value = [...selectedMaterialIds.value, materialId];
+  }
 }
 
-function openFastReviewForEntityIds(ids: string[]) {
-  showBatchEnrichModal.value = false;
-  const idSet = new Set(ids);
-  if (!idSet.size) return;
-  const items: FastReviewQueueItem[] =
-    viewMode.value === 'entities'
-      ? entityItems.value.filter((e) => idSet.has(e.entity_id)).map(toFastReviewItemFromEntity)
-      : groupedViewData.value.allGroups
-          .filter((g) => g.category === 'performance_contract' && idSet.has(entityIdForPerformanceBucket(g)))
-          .map(toFastReviewItemFromBucket);
-  items.sort((a, b) => (b.amount_wan ?? -1) - (a.amount_wan ?? -1));
-  if (items.length) openFastReviewQueue(items, 0);
+function toggleSelectAllFilteredMaterials() {
+  if (allFilteredMaterialsSelected.value) {
+    const drop = new Set(filteredMaterials.value.map((m) => m.material_id));
+    selectedMaterialIds.value = selectedMaterialIds.value.filter((id) => !drop.has(id));
+  } else {
+    const merged = new Set(selectedMaterialIds.value);
+    for (const m of filteredMaterials.value) merged.add(m.material_id);
+    selectedMaterialIds.value = Array.from(merged);
+  }
 }
 
-async function handleBatchVerifySelected() {
-  if (!selectedContractIds.value.length || batchVerifying.value) return;
-  batchVerifying.value = true;
+function selectAllPendingMaterials() {
+  selectedMaterialIds.value = filteredMaterials.value
+    .filter((m) => m.status === 'pending_review')
+    .map((m) => m.material_id);
+}
+
+// Unified batch actions
+async function handleBatchVerifySelectedContracts() {
+  const ids = selectedContractEntityIds.value;
+  if (!ids.length || batchBusy.value) return;
+  batchBusy.value = true;
   try {
     const res = await api.batchVerifyArchiveEntities({
-      entity_ids: [...selectedContractIds.value],
+      entity_ids: ids,
       verification_status: 'human_verified',
     });
     toast.success(
       `已批量核定锁定 ${res.updated_entities} 份合同`,
-      '已锁定防覆盖，后续同步和 AI 批量识别不再改写这些合同',
+      '后续目录同步与 AI 批量识别不再覆盖已核定合同',
     );
-    selectedContractIds.value = [];
+    selectedEntityIds.value = [];
     await loadAll();
   } catch (err) {
     toast.error(err instanceof ApiError ? err.message : '批量核定锁定失败。');
   } finally {
-    batchVerifying.value = false;
+    batchBusy.value = false;
   }
 }
 
-async function handleFastReviewUpdated(updated: ArchiveEntitySummary | null) {
-  if (updated) {
-    delete entityPagesCache[updated.entity_id];
-  }
-  await loadAll();
-}
-
-async function handleBatchEnrichCompleted() {
-  selectedContractIds.value = [];
-  await loadAll();
-}
-
-const missingFlagFilterOptions = computed(() => {
-  if (filterCategory.value === 'personnel_social_security') {
-    return [
-      { value: 'all', label: '全部齐备度' },
-      { value: '__any__', label: '仅看有缺件' },
-      { value: 'social_security', label: '缺社保' },
-      { value: 'labor_contract', label: '缺劳动合同' },
-      { value: 'expired', label: '证照已过期' },
-    ];
-  }
-  return [
-    { value: 'all', label: '全部齐备度' },
-    { value: '__any__', label: '仅看有缺件' },
-    { value: 'contract_stamp', label: '缺签章' },
-    { value: 'invoice', label: '缺发票' },
-    { value: 'acceptance', label: '缺验收' },
-    { value: 'amount_wan', label: '缺金额' },
-    { value: 'client_name', label: '缺业主' },
-    { value: 'expired', label: '已过期' },
-  ];
-});
-
-const sortByOptions = [
-  { value: 'updated_desc', label: '最近更新' },
-  { value: 'year_desc', label: '年份最新' },
-  { value: 'year_asc', label: '年份最早' },
-  { value: 'amount_desc', label: '金额从高到低' },
-  { value: 'amount_asc', label: '金额从低到高' },
-  { value: 'title_asc', label: '名称排序' },
-];
-
-function applyTierFilter(tier: 'all' | 'hot' | 'cold') {
-  entityFilters.tier = tier;
-  if (tier === 'hot') {
-    entityFilters.year_from = String(HOT_SINCE_YEAR);
-    entityFilters.year_to = '';
-  } else if (tier === 'cold') {
-    entityFilters.year_from = '';
-    entityFilters.year_to = String(HOT_SINCE_YEAR - 1);
-  } else {
-    entityFilters.year_from = '';
-    entityFilters.year_to = '';
+async function handleBatchEntityStatus(nextStatus: MaterialStatus) {
+  if (!isSuperadmin.value || !selectedEntityIds.value.length || batchBusy.value) return;
+  batchBusy.value = true;
+  let updated = 0;
+  try {
+    for (const eid of selectedEntityIds.value) {
+      await api.updateArchiveEntityCard(eid, { status: nextStatus });
+      delete entityPagesCache[eid];
+      updated += 1;
+    }
+    const label = MATERIAL_STATUS_META[nextStatus].label;
+    toast.success(`已批量更新 ${updated} 套档案`, `当前状态：${label}`);
+    selectedEntityIds.value = [];
+    await loadAll();
+  } catch (err) {
+    toast.error('批量更新套包状态失败', err instanceof ApiError ? err.message : '请刷新重试。');
+    if (updated > 0) await loadAll();
+  } finally {
+    batchBusy.value = false;
   }
 }
 
-function resetEntityFilters() {
-  entityFilters.tier = 'all';
-  entityFilters.year_from = '';
-  entityFilters.year_to = '';
-  entityFilters.amount_min = '';
-  entityFilters.amount_max = '';
-  entityFilters.discipline_tag = 'all';
-  entityFilters.missing_flag = 'all';
-  entityFilters.verification_status = 'all';
-  entityFilters.personnel_binding = 'all';
-  entityFilters.sort_by = 'updated_desc';
-  searchText.value = '';
-  debouncedSearch.value = '';
-  filterStatus.value = 'all';
-  personnelFilters.employment_status = 'all';
-  personnelFilters.dispatch_status = 'all';
+async function handleBatchMaterialStatus(targetStatus: MaterialStatus) {
+  if (!isSuperadmin.value || !selectedMaterials.value.length || batchBusy.value) return;
+  batchBusy.value = true;
+  try {
+    const res = await api.batchUpdateMaterialStatus({
+      items: selectedMaterials.value.map((m) => ({ material_id: m.material_id, expected_version: m.version })),
+      status: targetStatus,
+    });
+    const label = MATERIAL_STATUS_META[targetStatus].label;
+    toast.success(`已更新 ${res.updated_count} 份资料`, `当前状态：${label}`);
+    selectedMaterialIds.value = [];
+    await loadAll();
+  } catch (err) {
+    toast.error('批量更新状态失败', err instanceof ApiError ? err.message : '部分资料版本已变动，请刷新重试。');
+  } finally {
+    batchBusy.value = false;
+  }
 }
 
+// Grouped docs inside expanded package row
 interface GroupedEntityDoc {
   document_id: string;
   material_id: string | null;
+  material_version: number | null;
   filename: string;
   file_format: string;
+  size_bytes: number;
   page_count: number;
   tagged_pages: Array<{ page_no: number; page_role: string }>;
+  aux_count: number;
   pages: ArchiveEntityPageItem[];
 }
 
-const AUXILIARY_PAGE_ROLE_SET = new Set(['目录页', '技术规范/附件', '通用/专用条款', '空白/无字页']);
-
-function groupedEntityDocs(entityId: string): Array<GroupedEntityDoc & { aux_count: number }> {
+function groupedEntityDocs(entityId: string): GroupedEntityDoc[] {
   const resp = entityPagesCache[entityId];
   if (!resp) return [];
-  const map = new Map<string, GroupedEntityDoc & { aux_count: number }>();
+  const map = new Map<string, GroupedEntityDoc>();
   for (const p of resp.items) {
     let doc = map.get(p.document_id);
     if (!doc) {
       doc = {
         document_id: p.document_id,
         material_id: p.material_id,
+        material_version: p.material_version,
         filename: p.original_filename,
         file_format: p.file_format,
+        size_bytes: p.size_bytes,
         page_count: p.document_page_count || 1,
         tagged_pages: [],
         aux_count: 0,
@@ -1114,24 +829,85 @@ function groupedEntityDocs(entityId: string): Array<GroupedEntityDoc & { aux_cou
   return Array.from(map.values()).sort((a, b) => b.page_count - a.page_count || a.filename.localeCompare(b.filename, 'zh-CN'));
 }
 
-function entityHasFlag(ent: ArchiveEntitySummary, bit: number): boolean {
-  return Boolean((ent.evidence_flags_mask || 0) & bit);
-}
-
-function switchViewMode(next: 'grouped' | 'table' | 'entities') {
-  if (viewMode.value === next) return;
-  exitBatchMode();
-  viewMode.value = next;
-  if (next === 'entities') {
-    entityPage.value = 1;
-    void loadEntities();
-  } else if (!materials.value.length && (health.value?.counts.total || 0) <= LARGE_ARCHIVE_THRESHOLD) {
-    void api.listMaterials().then((mats) => {
-      materials.value = mats;
-    }).catch(() => {});
+async function ensureEntityPages(entityId: string): Promise<ArchiveEntityPagesResponse | null> {
+  if (entityPagesCache[entityId]) return entityPagesCache[entityId]!;
+  if (entityPagesLoading[entityId]) return null;
+  entityPagesLoading[entityId] = true;
+  try {
+    const resp = await api.getArchiveEntityPages(entityId, { page: 1, page_size: 200 });
+    entityPagesCache[entityId] = resp;
+    return resp;
+  } catch (err) {
+    toast.error(err instanceof ApiError ? err.message : '加载套包原件明细失败。');
+    return null;
+  } finally {
+    entityPagesLoading[entityId] = false;
   }
 }
 
+async function toggleEntityExpand(entityId: string) {
+  const next = !entityExpanded[entityId];
+  entityExpanded[entityId] = next;
+  if (next) {
+    await ensureEntityPages(entityId);
+  }
+}
+
+async function openDirectPreviewForEntity(ent: ArchiveEntitySummary) {
+  if (directPreviewLoadingId.value) return;
+  directPreviewLoadingId.value = ent.entity_id;
+  try {
+    const resp = await ensureEntityPages(ent.entity_id);
+    const first = resp?.items?.[0];
+    if (!first) {
+      toast.info('该套包暂无可预览原件');
+      return;
+    }
+    if (first.material_id) {
+      previewTarget.value = {
+        name: ent.title || first.original_filename,
+        format: first.file_format,
+        materialId: first.material_id,
+        sourceUrl: api.materialFileUrl(first.material_id, { version: first.material_version ?? undefined }),
+        downloadUrl: api.materialFileUrl(first.material_id, { version: first.material_version ?? undefined, download: true }),
+        description: `${first.original_filename} · ${formatBytes(first.size_bytes)}`,
+      };
+      return;
+    }
+    previewTarget.value = {
+      name: ent.title || first.original_filename,
+      format: 'png',
+      sourceUrl: api.entityDocumentPagePreviewUrl(ent.entity_id, first.document_id, first.page_no || 1, 1600),
+      description: first.original_filename,
+    };
+  } finally {
+    directPreviewLoadingId.value = null;
+  }
+}
+
+async function openDirectDetailForEntity(ent: ArchiveEntitySummary) {
+  const resp = await ensureEntityPages(ent.entity_id);
+  const first = resp?.items?.[0];
+  if (first?.material_id) {
+    openDetail(first.material_id);
+    return;
+  }
+  openCardModalForEntity(ent, 'info');
+}
+
+function handlePackRowClick(ent: ArchiveEntitySummary) {
+  if (batchMode.value) {
+    toggleEntitySelect(ent.entity_id);
+    return;
+  }
+  if (ent.category !== 'performance_contract' && ent.category !== 'personnel_social_security' && ent.page_count <= 1) {
+    void openDirectPreviewForEntity(ent);
+    return;
+  }
+  void toggleEntityExpand(ent.entity_id);
+}
+
+// Data loaders
 async function loadEntities(targetPage = entityPage.value) {
   entityLoading.value = true;
   try {
@@ -1139,26 +915,26 @@ async function loadEntities(targetPage = entityPage.value) {
       const n = Number.parseInt(s.trim(), 10);
       return Number.isInteger(n) ? n : undefined;
     };
-    const parseNumOpt = (s: string) => {
-      const t = s.trim();
-      if (!t) return undefined;
-      const n = Number(t);
-      return Number.isFinite(n) && n >= 0 ? n : undefined;
-    };
+    const isContract = filterCategory.value === 'performance_contract';
     const resp = await api.listArchiveEntities({
       category: filterCategory.value === 'all' ? undefined : filterCategory.value,
       status: filterStatus.value === 'all' ? undefined : filterStatus.value,
-      verification_status: entityFilters.verification_status === 'all' ? undefined : entityFilters.verification_status,
+      verification_status:
+        isContract && entityFilters.verification_status !== 'all'
+          ? entityFilters.verification_status
+          : undefined,
       missing_flag:
-        entityFilters.missing_flag !== 'all' && entityFilters.missing_flag !== '__any__'
+        isContract && entityFilters.missing_flag !== 'all' && entityFilters.missing_flag !== '__any__'
           ? entityFilters.missing_flag
           : undefined,
-      has_missing: entityFilters.missing_flag === '__any__' ? true : undefined,
-      year_from: parseIntOpt(entityFilters.year_from),
-      year_to: parseIntOpt(entityFilters.year_to),
-      amount_min: parseNumOpt(entityFilters.amount_min),
-      amount_max: parseNumOpt(entityFilters.amount_max),
-      discipline_tag: entityFilters.discipline_tag === 'all' ? undefined : entityFilters.discipline_tag,
+      has_missing: isContract && entityFilters.missing_flag === '__any__' ? true : undefined,
+      year_from: isContract ? parseIntOpt(entityFilters.year_from) : undefined,
+      year_to: isContract ? parseIntOpt(entityFilters.year_to) : undefined,
+      amount_min: isContract && entityFilters.amount_min != null ? entityFilters.amount_min : undefined,
+      amount_max: isContract && entityFilters.amount_max != null ? entityFilters.amount_max : undefined,
+      discipline_tag: isContract && entityFilters.discipline_tag !== 'all' ? entityFilters.discipline_tag : undefined,
+      personnel_binding:
+        isContract && entityFilters.personnel_binding !== 'all' ? entityFilters.personnel_binding : undefined,
       keyword: debouncedSearch.value.trim() || undefined,
       employment_status:
         filterCategory.value === 'personnel_social_security' && personnelFilters.employment_status !== 'all'
@@ -1168,273 +944,36 @@ async function loadEntities(targetPage = entityPage.value) {
         filterCategory.value === 'personnel_social_security' && personnelFilters.dispatch_status !== 'all'
           ? personnelFilters.dispatch_status
           : undefined,
-      personnel_binding: entityFilters.personnel_binding === 'all' ? undefined : entityFilters.personnel_binding,
       include_resigned: personnelFilters.employment_status === 'resigned',
-      sort_by: entityFilters.sort_by,
+      sort_by: isContract ? entityFilters.sort_by : 'updated_desc',
       page: targetPage,
       page_size: entityPageSize.value,
     });
     entityItems.value = resp.items;
     entityTotal.value = resp.total;
     entityPage.value = resp.page;
+    const validIds = new Set(resp.items.map((e) => e.entity_id));
+    selectedEntityIds.value = selectedEntityIds.value.filter((id) => validIds.has(id));
   } catch (err) {
-    toast.error(err instanceof ApiError ? err.message : '加载分页主档失败。');
+    toast.error(err instanceof ApiError ? err.message : '加载公司档案列表失败。');
   } finally {
     entityLoading.value = false;
   }
 }
 
-async function toggleEntityExpand(entityId: string) {
-  const next = !entityExpanded[entityId];
-  entityExpanded[entityId] = next;
-  if (next && !entityPagesCache[entityId] && !entityPagesLoading[entityId]) {
-    entityPagesLoading[entityId] = true;
-    try {
-      entityPagesCache[entityId] = await api.getArchiveEntityPages(entityId, { page: 1, page_size: 200 });
-    } catch (err) {
-      toast.error(err instanceof ApiError ? err.message : '加载套包页明细失败。');
-    } finally {
-      entityPagesLoading[entityId] = false;
-    }
-  }
-}
-
-function openBatchEnrichAll() {
-  batchEnrichPreset.value = { entityIds: null, title: '' };
-  showBatchEnrichModal.value = true;
-}
-
-function openBatchEnrichSingle(entityId: string, title: string) {
-  batchEnrichPreset.value = { entityIds: [entityId], title };
-  showBatchEnrichModal.value = true;
-}
-
-function openCardModalForEntity(ent: ArchiveEntitySummary) {
-  cardModalEntity.value = ent;
-}
-
-async function openCardModalForBucket(bucket: MaterialGroupBucket) {
-  const eid = `library-group-${bucket.category}-${bucket.group_key}`;
+async function ensureMaterialsLoaded(force = false) {
+  if (materialsLoaded.value && !force) return;
+  materialsLoading.value = true;
   try {
-    const resp = await api.listArchiveEntities({ category: bucket.category, keyword: bucket.group_title, page: 1, page_size: 20 });
-    const match = resp.items.find((e) => e.entity_id === eid || e.group_key === bucket.group_key);
-    if (match) {
-      cardModalEntity.value = match;
-      return;
-    }
-  } catch {
-    // Fallback to synthetic summary from bucket below
-  }
-  cardModalEntity.value = {
-    entity_id: eid,
-    group_key: bucket.group_key,
-    category: bucket.category,
-    sub_type: null,
-    sub_type_label: '',
-    title: bucket.group_title,
-    status: bucket.activeCount > 0 ? 'active' : bucket.pendingCount > 0 ? 'pending_review' : 'inactive',
-    verification_status: bucket.verificationStatus || 'auto_indexed',
-    summary_text: '',
-    contract_code: typeof bucket.mergedFacts.contract_code === 'string' ? bucket.mergedFacts.contract_code : null,
-    client_name: typeof bucket.mergedFacts.client_name === 'string' ? bucket.mergedFacts.client_name : null,
-    sign_year: bucket.mergedFacts.signed_year ? Number(bucket.mergedFacts.signed_year) : null,
-    amount_wan: bucket.mergedFacts.contract_amount_wan != null ? Number(bucket.mergedFacts.contract_amount_wan) : null,
-    person_name: typeof bucket.mergedFacts.person_name === 'string' ? bucket.mergedFacts.person_name : null,
-    employment_status: typeof bucket.mergedFacts.employment_status === 'string' ? bucket.mergedFacts.employment_status : null,
-    dispatch_status: typeof bucket.mergedFacts.dispatch_status === 'string' ? bucket.mergedFacts.dispatch_status : null,
-    discipline_tags: [],
-    structured_facts: bucket.mergedFacts,
-    evidence_flags_mask: 0,
-    missing_flags: [],
-    page_count: bucket.items.length,
-    valid_from: null,
-    valid_through: bucket.earliestValidThrough,
-    from_rev: 0,
-    to_rev: null,
-    updated_at: null,
-  };
-}
-
-function openPdfTagger(entityId: string, title: string) {
-  pdfTaggerTarget.value = { entity_id: entityId, title };
-}
-
-function openMonthlySsModal(groupKey: string | null, personName: string, groupTitle: string) {
-  if (!groupKey) return;
-  monthlySsTarget.value = { group_key: groupKey, person_name: personName || groupTitle, group_title: groupTitle };
-}
-
-function openUploadForEntity(ent: ArchiveEntitySummary) {
-  openUploadModal(ent.category, ent.group_key ? {
-    compositeKey: `${ent.category}::${ent.group_key}`,
-    category: ent.category,
-    group_key: ent.group_key,
-    group_title: ent.title,
-    items: [],
-    mergedFacts: ent.structured_facts || {},
-    activeCount: 0,
-    pendingCount: 0,
-    inactiveCount: 0,
-    expiringCount: 0,
-    certSummary: '',
-    earliestValidThrough: ent.valid_through,
-    verificationStatus: ent.verification_status,
-    reviewReason: entityReviewReason(ent),
-    fourStatus: entityFourStatus(ent),
-    needsReview: entityNeedsReview(ent),
-    flags: { stamp: false, invoice: false, acceptance: false, social: false, labor: false },
-  } : undefined);
-}
-
-function openRenameForEntity(ent: ArchiveEntitySummary) {
-  if (!ent.group_key) {
-    openCardModalForEntity(ent);
-    return;
-  }
-  openRenameModal({
-    compositeKey: `${ent.category}::${ent.group_key}`,
-    category: ent.category,
-    group_key: ent.group_key,
-    group_title: ent.title,
-    items: new Array(ent.page_count),
-    mergedFacts: ent.structured_facts || {},
-    activeCount: 0,
-    pendingCount: 0,
-    inactiveCount: 0,
-    expiringCount: 0,
-    certSummary: '',
-    earliestValidThrough: ent.valid_through,
-    verificationStatus: ent.verification_status,
-    reviewReason: entityReviewReason(ent),
-    fourStatus: entityFourStatus(ent),
-    needsReview: entityNeedsReview(ent),
-    flags: { stamp: false, invoice: false, acceptance: false, social: false, labor: false },
-  });
-}
-
-function openPersonnelStatusForEntity(ent: ArchiveEntitySummary) {
-  if (!ent.group_key) return;
-  openPersonnelStatusModal({
-    compositeKey: `${ent.category}::${ent.group_key}`,
-    category: ent.category,
-    group_key: ent.group_key,
-    group_title: ent.title,
-    items: new Array(ent.page_count),
-    mergedFacts: {
-      ...(ent.structured_facts || {}),
-      employment_status: ent.employment_status || 'unknown',
-      dispatch_status: ent.dispatch_status || 'unknown',
-    },
-    activeCount: 0,
-    pendingCount: 0,
-    inactiveCount: 0,
-    expiringCount: 0,
-    certSummary: '',
-    earliestValidThrough: ent.valid_through,
-    verificationStatus: ent.verification_status,
-    reviewReason: entityReviewReason(ent),
-    fourStatus: entityFourStatus(ent),
-    needsReview: entityNeedsReview(ent),
-    flags: { stamp: false, invoice: false, acceptance: false, social: false, labor: false },
-  });
-}
-
-async function handleEntityQuickStatus(ent: ArchiveEntitySummary, nextStatus: MaterialStatus) {
-  if (!isSuperadmin.value) return;
-  try {
-    await api.updateArchiveEntityCard(ent.entity_id, { status: nextStatus });
-    toast.success(`已${nextStatus === 'active' ? '启用' : '停用'}整套「${ent.title}」`);
-    delete entityPagesCache[ent.entity_id];
-    await loadAll();
+    const mats = await api.listMaterials();
+    materials.value = mats;
+    materialsLoaded.value = true;
+    const validIds = new Set(mats.map((m) => m.material_id));
+    selectedMaterialIds.value = selectedMaterialIds.value.filter((id) => validIds.has(id));
   } catch (err) {
-    toast.error(err instanceof ApiError ? err.message : '更新套包状态失败。');
-  }
-}
-
-async function handleEntityModalSaved(updated: ArchiveEntitySummary | null) {
-  if (updated) {
-    delete entityPagesCache[updated.entity_id];
-  }
-  cardModalEntity.value = null;
-  await loadAll();
-}
-
-async function handlePdfTagsSaved(updated: ArchiveEntitySummary | null) {
-  if (updated) {
-    delete entityPagesCache[updated.entity_id];
-  }
-  await loadAll();
-}
-
-const expiringCount = computed(() => statusStats.value.expired_active + statusStats.value.expiring_30d_active);
-
-const healthAttentionCount = computed(() => {
-  const warnChecks = (health.value?.readiness_checks || []).filter((c) => c.status !== 'ok').length;
-  return expiringCount.value + (statusStats.value.pending_review > 0 ? 1 : 0) + (expiringCount.value === 0 ? warnChecks : 0);
-});
-
-const healthPillLabel = computed(() => {
-  if (expiringCount.value > 0) return `${expiringCount.value} 项效期预警`;
-  const warnChecks = (health.value?.readiness_checks || []).filter((c) => c.status !== 'ok').length;
-  if (warnChecks > 0) return `${warnChecks} 项待补齐`;
-  return '档案齐备';
-});
-
-const selectedItems = computed(() => {
-  const idSet = new Set(selectedIds.value);
-  return materials.value.filter((m) => idSet.has(m.material_id));
-});
-
-const allFilteredSelected = computed(() => {
-  if (!filteredMaterials.value.length) return false;
-  const idSet = new Set(selectedIds.value);
-  return filteredMaterials.value.every((m) => idSet.has(m.material_id));
-});
-
-function concisePackFacts(bucket: MaterialGroupBucket): string[] {
-  const f = bucket.mergedFacts || {};
-  if (bucket.category === 'performance_contract') {
-    const out: string[] = [];
-    if (f.client_name) out.push(String(f.client_name));
-    if (f.signed_year) out.push(`${f.signed_year} 年`);
-    if (f.contract_amount_wan != null && f.contract_amount_wan !== '') out.push(`${f.contract_amount_wan} 万元`);
-    if (f.project_manager_name) out.push(`PM：${f.project_manager_name}`);
-    return out.slice(0, 3);
-  }
-  if (bucket.category === 'personnel_social_security') {
-    const out: string[] = [];
-    if (bucket.certSummary && bucket.certSummary !== '待补证书信息') out.push(bucket.certSummary);
-    if (f.current_project) out.push(`占用：${f.current_project}`);
-    if (f.available_after) out.push(`预计释放 ${f.available_after}`);
-    return out.slice(0, 3);
-  }
-  const hidden = new Set(['employment_status', 'dispatch_status', 'has_contract_stamp', 'has_invoice', 'has_acceptance', 'has_award_notice', 'has_social_security', 'has_labor_contract']);
-  return formatStructuredFactPills(f)
-    .filter((p) => !hidden.has(p.key))
-    .slice(0, 3)
-    .map((p) => p.text);
-}
-
-function personnelStatusTag(facts: Record<string, StructuredFactValue>): { label: string; tone: string } {
-  const emp = String(facts.employment_status || 'unknown');
-  const disp = String(facts.dispatch_status || 'unknown');
-  if (emp === 'resigned') return { label: '已离职', tone: 'muted' };
-  const empPrefix = emp === 'retired_rehire' ? '返聘 · ' : emp === 'active' ? '在职 · ' : '';
-  if (disp === 'available') return { label: `${empPrefix}可拟派`, tone: 'success' };
-  if (disp === 'assigned') return { label: `${empPrefix}在建占用`, tone: 'warning' };
-  if (disp === 'restricted') return { label: `${empPrefix}暂不可派`, tone: 'danger' };
-  if (emp === 'active') return { label: '在职 · 可派待维护', tone: 'muted' };
-  if (emp === 'retired_rehire') return { label: '退休返聘', tone: 'info' };
-  return { label: '状态待维护', tone: 'muted' };
-}
-
-function quickJumpCategory(cat: string) {
-  activeTab.value = 'materials';
-  filterCategory.value = cat;
-  filterStatus.value = 'all';
-  if (cat !== 'personnel_social_security') {
-    personnelFilters.employment_status = 'all';
-    personnelFilters.dispatch_status = 'all';
+    toast.error(err instanceof ApiError ? err.message : '加载单文件列表失败。');
+  } finally {
+    materialsLoading.value = false;
   }
 }
 
@@ -1443,60 +982,6 @@ function syncProfileDraft(data: CompanyProfile) {
     profileDraft[field.key] = data.fields[field.key] || '';
   }
 }
-
-watch(
-  () => uploadForm.category,
-  (nextCat) => {
-    if (uploadGroupPreset.value !== '__new__') {
-      const stillValid = existingGroups.value.some(
-        (g) => g.category === nextCat && g.group_key === uploadGroupPreset.value,
-      );
-      if (!stillValid) uploadGroupPreset.value = '__new__';
-    }
-    resetFactsObject(uploadFacts, nextCat);
-  },
-);
-
-watch(uploadGroupPreset, (preset) => {
-  if (preset === '__new__') return;
-  const found = matchingCategoryGroups.value.find((g) => g.group_key === preset);
-  if (found) {
-    uploadForm.group_key = found.group_key;
-    uploadForm.group_title = found.group_title;
-  }
-});
-
-watch(filterCategory, (next) => {
-  if (next !== 'personnel_social_security') {
-    personnelFilters.employment_status = 'all';
-    personnelFilters.dispatch_status = 'all';
-  }
-});
-
-watch(
-  [
-    filterCategory,
-    filterStatus,
-    debouncedSearch,
-    () => personnelFilters.employment_status,
-    () => personnelFilters.dispatch_status,
-    () => entityFilters.year_from,
-    () => entityFilters.year_to,
-    () => entityFilters.amount_min,
-    () => entityFilters.amount_max,
-    () => entityFilters.discipline_tag,
-    () => entityFilters.missing_flag,
-    () => entityFilters.verification_status,
-    () => entityFilters.personnel_binding,
-    () => entityFilters.sort_by,
-  ],
-  () => {
-    if (viewMode.value === 'entities') {
-      entityPage.value = 1;
-      void loadEntities(1);
-    }
-  },
-);
 
 async function loadAll() {
   loading.value = true;
@@ -1515,24 +1000,72 @@ async function loadAll() {
     archiveSummary.value = archive;
     personnelAlerts.value = pAlerts;
     facets.value = entFacets;
-    if ((libHealth.counts.total || 0) > LARGE_ARCHIVE_THRESHOLD) {
-      viewMode.value = 'entities';
-      materials.value = [];
-      selectedIds.value = [];
-      await loadEntities(entityPage.value);
+
+    if (viewMode.value === 'files') {
+      await ensureMaterialsLoaded(true);
     } else {
-      const mats = await api.listMaterials();
-      materials.value = mats;
-      const validIds = new Set(mats.map((m) => m.material_id));
-      selectedIds.value = selectedIds.value.filter((id) => validIds.has(id));
-      if (viewMode.value === 'entities') {
-        await loadEntities(entityPage.value);
+      await loadEntities(entityPage.value);
+      if (materialsLoaded.value) {
+        void ensureMaterialsLoaded(true);
       }
     }
   } catch (err) {
     loadError.value = err instanceof ApiError ? err.message : '加载公司资料库失败。';
   } finally {
     loading.value = false;
+  }
+}
+
+function switchViewMode(next: 'packages' | 'files') {
+  if (viewMode.value === next) return;
+  exitBatchMode();
+  viewMode.value = next;
+  if (next === 'files') {
+    visibleTableCount.value = TABLE_PAGE_SIZE;
+    void ensureMaterialsLoaded(!materialsLoaded.value);
+  } else {
+    entityPage.value = 1;
+    void loadEntities(1);
+  }
+}
+
+function applyTierFilter(tier: 'all' | 'hot' | 'cold') {
+  entityFilters.tier = tier;
+  if (tier === 'hot') {
+    entityFilters.year_from = String(HOT_SINCE_YEAR);
+    entityFilters.year_to = '';
+  } else if (tier === 'cold') {
+    entityFilters.year_from = '';
+    entityFilters.year_to = String(HOT_SINCE_YEAR - 1);
+  } else {
+    entityFilters.year_from = '';
+    entityFilters.year_to = '';
+  }
+}
+
+function resetContractFilters() {
+  entityFilters.tier = 'all';
+  entityFilters.year_from = '';
+  entityFilters.year_to = '';
+  entityFilters.amount_min = undefined;
+  entityFilters.amount_max = undefined;
+  entityFilters.discipline_tag = 'all';
+  entityFilters.missing_flag = 'all';
+  entityFilters.verification_status = 'all';
+  entityFilters.personnel_binding = 'all';
+  entityFilters.sort_by = 'updated_desc';
+}
+
+function quickJumpCategory(cat: string) {
+  activeTab.value = 'materials';
+  filterCategory.value = cat;
+  filterStatus.value = 'all';
+  if (cat !== 'personnel_social_security') {
+    personnelFilters.employment_status = 'all';
+    personnelFilters.dispatch_status = 'all';
+  }
+  if (cat !== 'performance_contract') {
+    showAdvancedFilters.value = false;
   }
 }
 
@@ -1545,93 +1078,159 @@ function handleReadinessClick(key: string) {
   quickJumpCategory(key);
 }
 
-function toggleSelectAllFiltered() {
-  if (allFilteredSelected.value) {
-    const filteredSet = new Set(filteredMaterials.value.map((m) => m.material_id));
-    selectedIds.value = selectedIds.value.filter((id) => !filteredSet.has(id));
+function jumpToPendingReview() {
+  activeTab.value = 'materials';
+  filterCategory.value = 'all';
+  filterStatus.value = 'pending_review';
+  showHealthDrawer.value = false;
+  switchViewMode('files');
+}
+
+function jumpToPendingPersonnelBinding() {
+  activeTab.value = 'materials';
+  filterCategory.value = 'performance_contract';
+  filterStatus.value = 'all';
+  entityFilters.personnel_binding = 'pending';
+  showAdvancedFilters.value = true;
+  showHealthDrawer.value = false;
+  if (viewMode.value !== 'packages') {
+    switchViewMode('packages');
   } else {
-    const merged = new Set(selectedIds.value);
-    for (const m of filteredMaterials.value) merged.add(m.material_id);
-    selectedIds.value = Array.from(merged);
+    entityPage.value = 1;
+    void loadEntities(1);
   }
 }
 
-function selectAllPendingFiltered() {
-  selectedIds.value = filteredMaterials.value
-    .filter((m) => m.status === 'pending_review')
-    .map((m) => m.material_id);
-}
-
-function toggleSelection(materialId: string) {
-  if (selectedIds.value.includes(materialId)) {
-    selectedIds.value = selectedIds.value.filter((id) => id !== materialId);
-  } else {
-    selectedIds.value = [...selectedIds.value, materialId];
+function focusPersonFromAlert(personName: string, materialId: string | null) {
+  if (materialId) {
+    openDetail(materialId);
+    return;
   }
+  activeTab.value = 'materials';
+  filterCategory.value = 'personnel_social_security';
+  filterStatus.value = 'active';
+  searchText.value = personName;
+  debouncedSearch.value = personName;
+  showHealthDrawer.value = false;
 }
 
-function exitBatchMode() {
-  batchMode.value = false;
-  selectedIds.value = [];
+// Modal launchers
+function openCardModalForEntity(ent: ArchiveEntitySummary, tab: 'info' | 'pages' | 'subitems' = 'info') {
+  cardModalState.entity = ent;
+  cardModalState.initialTab = ent.category === 'performance_contract' ? tab : 'info';
 }
 
-async function handleBatchStatus(targetStatus: MaterialStatus, explicitItems?: MaterialSummary[]) {
-  if (!isSuperadmin.value || batchUpdating.value) return;
-  const targets = explicitItems || selectedItems.value;
-  if (!targets.length) return;
-  batchUpdating.value = true;
-  try {
-    const res = await api.batchUpdateMaterialStatus({
-      items: targets.map((m) => ({ material_id: m.material_id, expected_version: m.version })),
-      status: targetStatus,
-    });
-    const label = MATERIAL_STATUS_META[targetStatus].label;
-    toast.success(`已更新 ${res.updated_count} 份资料`, `当前状态：${label}`);
-    selectedIds.value = [];
-    await loadAll();
-  } catch (err) {
-    toast.error('批量更新状态失败', err instanceof ApiError ? err.message : '部分资料版本已变动，请刷新重试。');
-  } finally {
-    batchUpdating.value = false;
+function openBatchEnrichAll() {
+  batchEnrichPreset.value = { entityIds: null, title: '' };
+  showBatchEnrichModal.value = true;
+}
+
+function openBatchEnrichSingle(entityId: string, title: string) {
+  batchEnrichPreset.value = { entityIds: [entityId], title };
+  showBatchEnrichModal.value = true;
+}
+
+function openBatchEnrichSelected() {
+  const ids = selectedContractEntityIds.value;
+  if (!ids.length) return;
+  batchEnrichPreset.value = { entityIds: [...ids], title: `已选 ${ids.length} 份合同` };
+  showBatchEnrichModal.value = true;
+}
+
+function openFastReviewQueue(items: FastReviewQueueItem[], initialIndex = 0) {
+  if (!items.length) return;
+  fastReviewModal.queue = items;
+  fastReviewModal.initialIndex = Math.max(0, Math.min(initialIndex, items.length - 1));
+  fastReviewModal.open = true;
+}
+
+function openFastReviewForNeedsReview() {
+  openFastReviewQueue(needsReviewContracts.value, 0);
+}
+
+function openFastReviewForSingleEntity(ent: ArchiveEntitySummary) {
+  if (entityNeedsReview(ent) && needsReviewContracts.value.some((x) => x.entity_id === ent.entity_id)) {
+    const idx = needsReviewContracts.value.findIndex((x) => x.entity_id === ent.entity_id);
+    openFastReviewQueue(needsReviewContracts.value, idx);
+    return;
   }
+  const allContracts = entityItems.value
+    .filter((e) => e.category === 'performance_contract')
+    .map(toFastReviewItemFromEntity);
+  const idx = allContracts.findIndex((x) => x.entity_id === ent.entity_id);
+  openFastReviewQueue(allContracts.length ? allContracts : [toFastReviewItemFromEntity(ent)], Math.max(0, idx));
 }
 
-function openPersonnelStatusModal(bucket: MaterialGroupBucket) {
-  personnelStatusTarget.value = bucket;
-  personnelStatusError.value = '';
-  const facts = bucket.mergedFacts || {};
-  personnelStatusForm.employment_status = String(facts.employment_status || 'unknown');
-  personnelStatusForm.dispatch_status = String(facts.dispatch_status || 'unknown');
-  personnelStatusForm.current_project = facts.current_project ? String(facts.current_project) : '';
-  personnelStatusForm.available_after = facts.available_after ? String(facts.available_after) : '';
+function openFastReviewForSelected() {
+  const ids = new Set(selectedContractEntityIds.value);
+  if (!ids.size) return;
+  const items = entityItems.value
+    .filter((e) => ids.has(e.entity_id))
+    .map(toFastReviewItemFromEntity)
+    .sort((a, b) => (b.amount_wan ?? -1) - (a.amount_wan ?? -1));
+  openFastReviewQueue(items, 0);
 }
 
-async function handleSavePersonnelGroupStatus() {
-  const target = personnelStatusTarget.value;
-  if (!target || !isSuperadmin.value) return;
-  savingPersonnelStatus.value = true;
-  personnelStatusError.value = '';
-  try {
-    const res = await api.updatePersonnelGroupStatus(target.group_key, {
-      employment_status: personnelStatusForm.employment_status,
-      dispatch_status: personnelStatusForm.dispatch_status,
-      current_project: personnelStatusForm.current_project.trim() || null,
-      available_after: personnelStatusForm.available_after.trim() || null,
-    });
-    personnelStatusTarget.value = null;
-    toast.success(`已更新「${target.group_title}」状态`, `已同步到整套 ${res.total_count} 件资料`);
-    await loadAll();
-  } catch (err) {
-    personnelStatusError.value = err instanceof ApiError ? err.message : '更新人员状态失败。';
-  } finally {
-    savingPersonnelStatus.value = false;
+function openFastReviewForEntityIds(ids: string[]) {
+  showBatchEnrichModal.value = false;
+  const idSet = new Set(ids);
+  if (!idSet.size) return;
+  const items = entityItems.value
+    .filter((e) => idSet.has(e.entity_id))
+    .map(toFastReviewItemFromEntity)
+    .sort((a, b) => (b.amount_wan ?? -1) - (a.amount_wan ?? -1));
+  if (items.length) openFastReviewQueue(items, 0);
+}
+
+function openPdfTagger(entityId: string, title: string) {
+  pdfTaggerTarget.value = { entity_id: entityId, title };
+}
+
+function openMonthlySsModal(groupKey: string | null, personName: string, groupTitle: string) {
+  if (!groupKey) return;
+  monthlySsTarget.value = { group_key: groupKey, person_name: personName || groupTitle, group_title: groupTitle };
+}
+
+function openRenameForEntity(ent: ArchiveEntitySummary) {
+  if (!ent.group_key) {
+    openCardModalForEntity(ent, 'info');
+    return;
   }
-}
-
-function openRenameModal(bucket: MaterialGroupBucket) {
-  renameTarget.value = bucket;
-  renameTitle.value = bucket.group_title;
+  renameTarget.value = {
+    category: ent.category,
+    group_key: ent.group_key,
+    title: ent.title,
+    page_count: ent.page_count,
+  };
+  renameTitle.value = ent.title;
   renameError.value = '';
+}
+
+function openPersonnelStatusForEntity(ent: ArchiveEntitySummary) {
+  if (!ent.group_key) return;
+  personnelStatusTarget.value = {
+    group_key: ent.group_key,
+    title: ent.title,
+    page_count: ent.page_count,
+  };
+  personnelStatusError.value = '';
+  const f = ent.structured_facts || {};
+  personnelStatusForm.employment_status = ent.employment_status || String(f.employment_status || 'unknown');
+  personnelStatusForm.dispatch_status = ent.dispatch_status || String(f.dispatch_status || 'unknown');
+  personnelStatusForm.current_project = f.current_project ? String(f.current_project) : '';
+  personnelStatusForm.available_after = f.available_after ? String(f.available_after) : '';
+}
+
+async function handleEntityQuickStatus(ent: ArchiveEntitySummary, nextStatus: MaterialStatus) {
+  if (!isSuperadmin.value) return;
+  try {
+    await api.updateArchiveEntityCard(ent.entity_id, { status: nextStatus });
+    toast.success(`已${nextStatus === 'active' ? '启用' : '停用'}整套「${ent.title}」`);
+    delete entityPagesCache[ent.entity_id];
+    await loadAll();
+  } catch (err) {
+    toast.error(err instanceof ApiError ? err.message : '更新套包状态失败。');
+  }
 }
 
 async function handleSaveRename() {
@@ -1642,7 +1241,7 @@ async function handleSaveRename() {
     renameError.value = '请填写新的套包名称。';
     return;
   }
-  if (next === target.group_title) {
+  if (next === target.title) {
     renameTarget.value = null;
     return;
   }
@@ -1660,6 +1259,28 @@ async function handleSaveRename() {
     renameError.value = err instanceof ApiError ? err.message : '重命名套包失败。';
   } finally {
     renamingGroup.value = false;
+  }
+}
+
+async function handleSavePersonnelGroupStatus() {
+  const target = personnelStatusTarget.value;
+  if (!target || !isSuperadmin.value) return;
+  savingPersonnelStatus.value = true;
+  personnelStatusError.value = '';
+  try {
+    const res = await api.updatePersonnelGroupStatus(target.group_key, {
+      employment_status: personnelStatusForm.employment_status,
+      dispatch_status: personnelStatusForm.dispatch_status,
+      current_project: personnelStatusForm.current_project.trim() || null,
+      available_after: personnelStatusForm.available_after.trim() || null,
+    });
+    personnelStatusTarget.value = null;
+    toast.success(`已更新「${target.title}」状态`, `已同步到整套 ${res.total_count} 件资料`);
+    await loadAll();
+  } catch (err) {
+    personnelStatusError.value = err instanceof ApiError ? err.message : '更新人员状态失败。';
+  } finally {
+    savingPersonnelStatus.value = false;
   }
 }
 
@@ -1709,20 +1330,22 @@ async function handleSaveProfile() {
   }
 }
 
-function openUploadModal(presetCategory?: MaterialCategory, presetGroup?: MaterialGroupBucket) {
+// Upload modal handlers
+function openUploadModal(presetCategory?: MaterialCategory, presetEntity?: { category: MaterialCategory; group_key: string | null; title: string }) {
   uploadFiles.value = [];
   uploadError.value = '';
   uploadProgressText.value = '';
+  uploadCollapseKeys.value = [];
   const targetCat =
-    presetGroup?.category ||
+    presetEntity?.category ||
     presetCategory ||
     (filterCategory.value !== 'all' ? (filterCategory.value as MaterialCategory) : 'business_license');
   uploadForm.category = targetCat;
   uploadForm.name = '';
   uploadForm.status = 'active';
-  uploadForm.group_key = presetGroup?.group_key || '';
-  uploadForm.group_title = presetGroup?.group_title || '';
-  uploadGroupPreset.value = presetGroup?.group_key || '__new__';
+  uploadForm.group_key = presetEntity?.group_key || '';
+  uploadForm.group_title = presetEntity?.title || '';
+  uploadGroupPreset.value = presetEntity?.group_key || '__new__';
   uploadForm.tagsText = '';
   uploadForm.valid_from = '';
   uploadForm.valid_through = '';
@@ -1731,6 +1354,14 @@ function openUploadModal(presetCategory?: MaterialCategory, presetGroup?: Materi
   uploadForm.autoEnrichAfterUpload = targetCat === 'performance_contract';
   resetFactsObject(uploadFacts, targetCat);
   showUploadModal.value = true;
+}
+
+function openUploadForEntity(ent: ArchiveEntitySummary) {
+  openUploadModal(ent.category, {
+    category: ent.category,
+    group_key: ent.group_key,
+    title: ent.title,
+  });
 }
 
 function pickUploadFiles(list: FileList | null) {
@@ -1753,7 +1384,6 @@ function pickUploadFiles(list: FileList | null) {
         uploadFacts[k] = v;
       }
     }
-    // Auto-fill package title for single-file contracts/personnel so they never fall into ungrouped orphan limbo
     if (!uploadForm.group_title.trim() && !uploadForm.group_key.trim()) {
       if (uploadForm.category === 'personnel_social_security') {
         uploadForm.group_title = hints.person_name ? `${hints.person_name} · 人员资质` : baseName;
@@ -1794,14 +1424,14 @@ async function handleUploadMaterial() {
     return;
   }
 
-    let groupKey = uploadForm.group_key.trim().toLowerCase();
-    let groupTitle = uploadForm.group_title.trim();
-    if (!groupTitle && !groupKey && (uploadForm.category === 'performance_contract' || uploadForm.category === 'personnel_social_security')) {
-      groupTitle = uploadForm.name.trim() || uploadFiles.value[0].name.replace(/\.[^.]+$/, '') || '新建套包';
-    }
-    if (groupTitle && !groupKey) {
-      groupKey = makeAutoGroupKey(uploadForm.category, groupTitle);
-    }
+  let groupKey = uploadForm.group_key.trim().toLowerCase();
+  let groupTitle = uploadForm.group_title.trim();
+  if (!groupTitle && !groupKey && (uploadForm.category === 'performance_contract' || uploadForm.category === 'personnel_social_security')) {
+    groupTitle = uploadForm.name.trim() || uploadFiles.value[0].name.replace(/\.[^.]+$/, '') || '新建套包';
+  }
+  if (groupTitle && !groupKey) {
+    groupKey = makeAutoGroupKey(uploadForm.category, groupTitle);
+  }
   if (groupKey && !/^[a-z0-9][a-z0-9_-]{0,79}$/.test(groupKey)) {
     uploadError.value = '分组编号仅支持小写字母、数字、短横线或下划线。';
     return;
@@ -1872,6 +1502,7 @@ async function handleUploadMaterial() {
   }
 }
 
+// Single-file preview & status toggle
 function openPreview(item: MaterialSummary) {
   previewTarget.value = materialPreview(item);
 }
@@ -1907,9 +1538,7 @@ async function handleQuickToggleStatus(item: MaterialSummary) {
       expected_version: item.version,
       status: nextStatus,
     });
-    toast.success(
-      wasPending ? '已核对并启用资料' : nextStatus === 'active' ? '已启用资料' : '已停用资料',
-    );
+    toast.success(wasPending ? '已核对并启用资料' : nextStatus === 'active' ? '已启用资料' : '已停用资料');
     await loadAll();
   } catch (err) {
     toast.error('切换状态失败', err instanceof ApiError ? err.message : '请刷新重试。');
@@ -1924,31 +1553,96 @@ async function handleApproveFromPreview() {
   await handleQuickToggleStatus(item);
 }
 
-function jumpToPendingReview() {
-  activeTab.value = 'materials';
-  filterCategory.value = 'all';
-  filterStatus.value = 'pending_review';
-  viewMode.value = 'table';
-  showHealthDrawer.value = false;
+async function handleEntityModalSaved(updated: ArchiveEntitySummary | null) {
+  if (updated) {
+    delete entityPagesCache[updated.entity_id];
+  } else if (cardModalState.entity) {
+    delete entityPagesCache[cardModalState.entity.entity_id];
+  }
+  await loadAll();
 }
 
-function jumpToPendingPersonnelBinding() {
-  activeTab.value = 'materials';
-  filterCategory.value = 'performance_contract';
-  filterStatus.value = 'all';
-  entityFilters.personnel_binding = 'pending';
-  viewMode.value = 'entities';
-  entityPage.value = 1;
-  showHealthDrawer.value = false;
-  void loadEntities(1);
+async function handleFastReviewUpdated(updated: ArchiveEntitySummary | null) {
+  if (updated) delete entityPagesCache[updated.entity_id];
+  await loadAll();
 }
+
+async function handleBatchEnrichCompleted() {
+  selectedEntityIds.value = [];
+  await loadAll();
+}
+
+async function handlePdfTagsSaved(updated: ArchiveEntitySummary | null) {
+  if (updated) delete entityPagesCache[updated.entity_id];
+  await loadAll();
+}
+
+// Watchers
+watch(
+  () => uploadForm.category,
+  (nextCat) => {
+    if (uploadGroupPreset.value !== '__new__') {
+      const stillValid = existingGroups.value.some(
+        (g) => g.category === nextCat && g.group_key === uploadGroupPreset.value,
+      );
+      if (!stillValid) uploadGroupPreset.value = '__new__';
+    }
+    resetFactsObject(uploadFacts, nextCat);
+  },
+);
+
+watch(uploadGroupPreset, (preset) => {
+  if (preset === '__new__') return;
+  const found = matchingCategoryGroups.value.find((g) => g.group_key === preset);
+  if (found) {
+    uploadForm.group_key = found.group_key;
+    uploadForm.group_title = found.group_title;
+  }
+});
+
+watch(filterCategory, (next) => {
+  if (next !== 'personnel_social_security') {
+    personnelFilters.employment_status = 'all';
+    personnelFilters.dispatch_status = 'all';
+  }
+  if (next !== 'performance_contract') {
+    showAdvancedFilters.value = false;
+  }
+});
+
+watch(
+  [
+    filterCategory,
+    filterStatus,
+    debouncedSearch,
+    () => personnelFilters.employment_status,
+    () => personnelFilters.dispatch_status,
+    () => entityFilters.year_from,
+    () => entityFilters.year_to,
+    () => entityFilters.amount_min,
+    () => entityFilters.amount_max,
+    () => entityFilters.discipline_tag,
+    () => entityFilters.missing_flag,
+    () => entityFilters.verification_status,
+    () => entityFilters.personnel_binding,
+    () => entityFilters.sort_by,
+  ],
+  () => {
+    visibleTableCount.value = TABLE_PAGE_SIZE;
+    if (viewMode.value === 'packages') {
+      entityPage.value = 1;
+      void loadEntities(1);
+    }
+  },
+);
 
 onMounted(loadAll);
 </script>
 
 <template>
   <div class="stack-md">
-    <div class="page-header">
+    <!-- Compact Header: Eliminates redundant KPI strip & duplicate Assistant primary button -->
+    <div class="page-header" style="margin-bottom: 6px">
       <div>
         <div class="breadcrumb">标书制作工作台 / 公司档案中心</div>
         <h1 class="page-title">公司档案中心</h1>
@@ -1956,107 +1650,9 @@ onMounted(loadAll);
           {{ profile.fields.company_name || '全员共用公共资料库' }} · 在用 {{ activePackCount }} 套（{{ statusStats.active }} 件已启用<template v-if="statusStats.pending_review > 0"> · {{ statusStats.pending_review }} 件待核</template><template v-if="statusStats.inactive > 0"> · {{ statusStats.inactive }} 件已停用</template>）
         </p>
       </div>
+
       <div class="header-actions">
-        <RouterLink
-          to="/company/assistant"
-          class="btn btn-primary"
-          title="适合把零散扫描图、多页证照或新员工证书打包拖进来，由 AI 自动拆页归档建档"
-        >
-          <Icon name="message" :size="15" />
-          <span>档案智能助手</span>
-        </RouterLink>
-        <button
-          v-if="isSuperadmin"
-          type="button"
-          class="btn btn-secondary"
-          data-testid="open-drive-sync-btn"
-          title="适合从公司盘/共享目录按年批量导入几十到上千份历史合同文件夹"
-          @click="showDriveSyncModal = true"
-        >
-          <Icon name="folder" :size="15" />
-          <span>目录同步导入</span>
-        </button>
-        <button
-          v-if="isSuperadmin"
-          type="button"
-          class="btn btn-secondary"
-          data-testid="open-batch-enrich-btn"
-          title="调用内网 OCR 与 AI 批量识别合同原件，自动填档案信息、标关键页与拆专业分项"
-          @click="openBatchEnrichAll"
-        >
-          <Icon name="play" :size="15" />
-          <span>AI 批量识别</span>
-        </button>
-        <button
-          v-if="isSuperadmin"
-          type="button"
-          class="btn btn-secondary"
-          data-testid="upload-material-btn"
-          title="适合直接上传单份清晰资料：营业执照、资质证、审计报告、或单份新签合同"
-          @click="openUploadModal()"
-        >
-          <Icon name="upload" :size="15" />
-          <span>上传资料</span>
-        </button>
-        <button type="button" class="btn btn-ghost" title="刷新资料库" aria-label="刷新资料库" @click="loadAll" :disabled="loading">
-          <Icon name="refresh" :size="15" />
-        </button>
-      </div>
-    </div>
-
-    <div v-if="loadError" class="banner banner-danger">
-      <Icon name="alert" :size="16" />
-      <span>{{ loadError }}</span>
-    </div>
-
-    <!-- Single compact overview strip (replaces 3 stacked KPI/readiness cards) -->
-    <div v-if="!loadError" class="archive-strip">
-      <div class="archive-strip-metrics">
-        <button
-          type="button"
-          class="archive-metric-btn"
-          :class="{ active: activeTab === 'materials' && filterCategory === 'all' }"
-          :title="`共 ${statusStats.total} 件原件，已启用 ${statusStats.active} 件`"
-          @click="quickJumpCategory('all')"
-        >
-          <span class="archive-metric-num">{{ activePackCount }}</span>
-          <span>在用成套</span>
-        </button>
-        <span class="archive-metric-sep" aria-hidden="true" />
-        <button
-          type="button"
-          class="archive-metric-btn"
-          :class="{ active: activeTab === 'materials' && filterCategory === 'performance_contract' }"
-          @click="quickJumpCategory('performance_contract')"
-        >
-          <span class="archive-metric-num">{{ archiveSummary?.performances.total ?? categoryPackCount('performance_contract') }}</span>
-          <span>业绩合同</span>
-        </button>
-        <span class="archive-metric-sep" aria-hidden="true" />
-        <button
-          type="button"
-          class="archive-metric-btn"
-          :class="{ active: activeTab === 'materials' && filterCategory === 'personnel_social_security' }"
-          @click="quickJumpCategory('personnel_social_security')"
-        >
-          <span class="archive-metric-num">{{ archiveSummary?.personnel.total ?? categoryPackCount('personnel_social_security') }}</span>
-          <span>在册人员</span>
-        </button>
-        <span class="archive-metric-sep" aria-hidden="true" />
-        <button
-          type="button"
-          class="archive-metric-btn"
-          :class="{ active: activeTab === 'materials' && filterCategory === 'qualification_certificate' }"
-          @click="quickJumpCategory('qualification_certificate')"
-        >
-          <span class="archive-metric-num">
-            {{ (archiveSummary?.by_category.qualification_certificate ?? categoryPackCount('qualification_certificate')) + (archiveSummary?.by_category.financial_audit ?? categoryPackCount('financial_audit')) }}
-          </span>
-          <span>资质与审计</span>
-        </button>
-      </div>
-
-      <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+        <!-- Inline Health & Compliance Pills -->
         <button
           v-if="(facets?.pending_personnel_binding_contracts ?? 0) > 0"
           type="button"
@@ -2098,14 +1694,54 @@ onMounted(loadAll);
           <span>{{ healthPillLabel }}</span>
           <span style="opacity: 0.65">{{ showHealthDrawer ? '▴' : '▾' }}</span>
         </button>
+
+        <!-- Library Actions (contextual to Tab 1 only) -->
+        <template v-if="activeTab === 'materials' && isSuperadmin">
+          <button
+            type="button"
+            class="btn btn-secondary"
+            data-testid="open-batch-enrich-btn"
+            title="调用 OCR 与 AI 批量识别合同原件，自动填档案信息、标关键页与拆专业分项"
+            @click="openBatchEnrichAll"
+          >
+            <Icon name="play" :size="14" />
+            <span>AI 批量识别</span>
+          </button>
+
+          <Dropdown :trigger="['click']" placement="bottomRight">
+            <button type="button" class="btn btn-primary" data-testid="add-material-menu-btn">
+              <Icon name="upload" :size="14" />
+              <span>添加资料 ▾</span>
+            </button>
+            <template #overlay>
+              <Menu>
+                <MenuItem key="upload" data-testid="upload-material-btn" @click="openUploadModal()">
+                  上传单份 / 成套资料
+                </MenuItem>
+                <MenuItem key="drive-sync" data-testid="open-drive-sync-btn" @click="showDriveSyncModal = true">
+                  目录同步导入（历史合同盘）
+                </MenuItem>
+                <MenuDivider />
+                <MenuItem key="assistant" @click="router.push('/company/assistant')">
+                  档案智能助手（扫描件拆页建档） →
+                </MenuItem>
+              </Menu>
+            </template>
+          </Dropdown>
+        </template>
       </div>
     </div>
 
-    <!-- Collapsible readiness & expiry drawer (collapsed by default) -->
+    <div v-if="loadError" class="banner banner-danger">
+      <Icon name="alert" :size="16" />
+      <span>{{ loadError }}</span>
+    </div>
+
+    <!-- Collapsible Readiness & Expiry Drawer (collapsed by default) -->
     <div v-if="health && showHealthDrawer" class="archive-health-drawer stack-sm">
       <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap">
         <span style="font-size: 13px; font-weight: 600">投标资料齐备度体检</span>
-        <div style="display: flex; gap: 8px; align-items: center">
+        <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap">
           <span v-if="archiveSummary" class="subtle" style="font-size: 12px">
             业绩含签章 {{ archiveSummary.performances.with_contract_stamp }}/{{ archiveSummary.performances.total }} ·
             含发票 {{ archiveSummary.performances.with_invoice }}/{{ archiveSummary.performances.total }} ·
@@ -2160,7 +1796,7 @@ onMounted(loadAll);
       <div
         v-if="personnelAlerts && personnelAlertUrgentCount > 0"
         class="banner banner-info"
-        style="padding: 8px 12px; margin-top: 6px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px"
+        style="padding: 8px 12px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px"
       >
         <div style="font-size: 12.5px">
           <strong>人员合规预警（90天）：</strong>
@@ -2182,44 +1818,26 @@ onMounted(loadAll);
       </div>
     </div>
 
-    <div class="tabs">
-      <button
-        type="button"
-        class="tab-btn"
-        :class="{ active: activeTab === 'materials' }"
-        @click="activeTab = 'materials'"
-      >
+    <!-- Primary Section Tabs -->
+    <div class="tabs" style="margin-bottom: 4px">
+      <button type="button" class="tab-btn" :class="{ active: activeTab === 'materials' }" @click="activeTab = 'materials'">
         公共资料库
       </button>
-      <button
-        type="button"
-        class="tab-btn"
-        :class="{ active: activeTab === 'profile' }"
-        @click="activeTab = 'profile'"
-      >
-        公司基础档案（v{{ profile.revision }}）
+      <button type="button" class="tab-btn" :class="{ active: activeTab === 'profile' }" @click="activeTab = 'profile'">
+        公司基础档案
       </button>
-      <button
-        type="button"
-        class="tab-btn"
-        :class="{ active: activeTab === 'habits' }"
-        @click="activeTab = 'habits'"
-      >
+      <button type="button" class="tab-btn" :class="{ active: activeTab === 'habits' }" @click="activeTab = 'habits'">
         写标习惯手册
       </button>
-      <button
-        type="button"
-        class="tab-btn"
-        :class="{ active: activeTab === 'letters' }"
-        @click="activeTab = 'letters'"
-      >
+      <button type="button" class="tab-btn" :class="{ active: activeTab === 'letters' }" @click="activeTab = 'letters'">
         常用函件模板
       </button>
     </div>
 
-    <!-- Tab 1: Materials -->
+    <!-- Tab 1: Unified Public Materials Archive -->
     <div v-if="activeTab === 'materials'" class="card">
       <div class="archive-toolbar">
+        <!-- Category Chips -->
         <div class="archive-toolbar-row">
           <div class="chip-row">
             <button
@@ -2228,14 +1846,17 @@ onMounted(loadAll);
               :class="{ active: filterCategory === 'all' }"
               @click="filterCategory = 'all'"
             >
-              全部 {{ viewMode === 'grouped' || viewMode === 'entities' ? totalPackCount : statusScopedMaterials.length }}
+              全部 {{ totalDisplayCount }}
             </button>
             <button
               v-for="cat in MATERIAL_CATEGORIES"
               :key="cat.value"
               type="button"
               class="chip"
-              :class="{ active: filterCategory === cat.value }"
+              :class="{
+                active: filterCategory === cat.value,
+                'is-empty': categoryDisplayCount(cat.value) === 0 && filterCategory !== cat.value,
+              }"
               @click="filterCategory = cat.value"
             >
               {{ shortCategoryLabel(cat.value) }} {{ categoryDisplayCount(cat.value) }}
@@ -2243,6 +1864,7 @@ onMounted(loadAll);
           </div>
         </div>
 
+        <!-- Clean Context-Aware Controls Row -->
         <div class="archive-toolbar-row">
           <div class="archive-filter-controls">
             <Input
@@ -2251,283 +1873,298 @@ onMounted(loadAll);
               style="width: 260px; max-width: 100%"
               placeholder="搜名称、业主、人名、证书、专业…"
             />
-            <template v-if="showPersonnelFilters">
+            <Select
+              v-model:value="filterStatus"
+              :options="statusFilterOptions"
+              style="width: 112px"
+              aria-label="状态筛选"
+            />
+            <template v-if="isPersonnelCategory">
               <Select
                 v-model:value="personnelFilters.employment_status"
                 :options="employmentFilterOptions"
-                style="width: 132px"
+                style="width: 128px"
                 aria-label="在职状态筛选"
               />
               <Select
                 v-model:value="personnelFilters.dispatch_status"
                 :options="dispatchFilterOptions"
-                style="width: 132px"
+                style="width: 128px"
                 aria-label="可派状态筛选"
               />
             </template>
-            <Select
-              v-model:value="filterStatus"
-              :options="statusFilterOptions"
-              style="width: 116px"
-              aria-label="状态筛选"
-            />
-            <Select
-              v-if="viewMode === 'grouped' && (filterCategory === 'all' || filterCategory === 'performance_contract')"
-              v-model:value="filterVerificationStatus"
-              :options="groupedVerificationFilterOptions"
-              style="width: 132px"
-              aria-label="识别状态筛选"
-            />
-            <Select
-              v-if="viewMode === 'grouped' && (filterCategory === 'all' || filterCategory === 'performance_contract')"
-              v-model:value="groupedSortBy"
-              :options="groupedSortOptions"
-              style="width: 124px"
-              aria-label="合同排序"
-            />
+            <template v-if="viewMode === 'packages' && isContractCategory">
+              <Select
+                v-model:value="entityFilters.verification_status"
+                :options="verificationFilterOptions"
+                style="width: 130px"
+                aria-label="识别状态筛选"
+              />
+              <Select
+                v-model:value="entityFilters.sort_by"
+                :options="sortByOptions"
+                style="width: 126px"
+                aria-label="合同排序"
+              />
+              <button
+                type="button"
+                class="btn btn-sm"
+                :class="showAdvancedFilters || activeAdvancedFilterCount > 0 ? 'btn-soft' : 'btn-ghost'"
+                @click="showAdvancedFilters = !showAdvancedFilters"
+              >
+                <span>更多筛选</span>
+                <span v-if="activeAdvancedFilterCount > 0" class="badge badge-brand" style="padding: 0 5px; font-size: 11px">
+                  {{ activeAdvancedFilterCount }}
+                </span>
+                <span style="opacity: 0.7">{{ showAdvancedFilters ? '▴' : '▾' }}</span>
+              </button>
+            </template>
           </div>
 
           <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap; flex-shrink: 0">
             <button
-              v-if="isSuperadmin && needsReviewContracts.length > 0"
+              v-if="viewMode === 'packages' && isContractCategory && isSuperadmin && needsReviewContracts.length > 0"
               type="button"
               class="btn btn-sm fast-review-toolbar-btn"
               data-testid="fast-review-toolbar-btn"
-              title="左图右表连续核对所有需确认合同（按金额从高到低排序）"
+              title="左图右表连续核对需确认合同（按金额从高到低排序）"
               @click="openFastReviewForNeedsReview"
             >
               <Icon name="eye" :size="13" />
               <span>快速核对（{{ needsReviewContracts.length }} 份）</span>
             </button>
             <button
-              v-if="isSuperadmin && unrecognizedVisibleContractIds.length > 0"
-              type="button"
-              class="btn btn-secondary btn-sm"
-              @click="selectUnrecognizedContracts"
-            >
-              勾选未识别（{{ unrecognizedVisibleContractIds.length }}）
-            </button>
-            <button
-              v-if="viewMode === 'grouped' && groupedViewData.groups.length"
-              type="button"
-              class="btn btn-ghost btn-sm"
-              @click="toggleExpandAll"
-            >
-              {{ allExpanded ? '全部收起' : '展开全部' }}
-            </button>
-            <button
-              v-if="isSuperadmin && viewMode !== 'entities' && filteredMaterials.length"
+              v-if="isSuperadmin"
               type="button"
               class="btn btn-sm"
-              :class="showBatchBar ? 'btn-secondary' : 'btn-ghost'"
-              @click="showBatchBar ? exitBatchMode() : (batchMode = true)"
+              :class="batchMode ? 'btn-soft' : 'btn-ghost'"
+              @click="batchMode ? exitBatchMode() : enterBatchMode()"
             >
-              {{ showBatchBar ? '退出批量' : '批量管理' }}
+              {{ batchMode ? '退出批量' : '批量管理' }}
             </button>
             <Segmented
               :value="viewMode"
               :options="viewModeOptions"
               size="small"
               aria-label="视图切换"
-              @update:value="(val) => switchViewMode(val as 'grouped' | 'table' | 'entities')"
+              @update:value="(val) => switchViewMode(val as 'packages' | 'files')"
             />
           </div>
         </div>
 
-        <!-- Large-archive server-side filter bar for Paginated Entities Workbench -->
-        <div v-if="viewMode === 'entities'" class="archive-toolbar-row" style="padding-top: 6px; border-top: 1px dashed var(--border-hairline); gap: 8px; flex-wrap: wrap">
-          <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
-            <template v-if="filterCategory === 'all' || filterCategory === 'performance_contract'">
-              <button
-                type="button"
-                class="chip"
-                :class="{ active: entityFilters.tier === 'all' && !entityFilters.year_from && !entityFilters.year_to }"
-                @click="applyTierFilter('all')"
-              >
-                全部年份
-              </button>
-              <button
-                type="button"
-                class="chip"
-                :class="{ active: entityFilters.tier === 'hot' }"
-                @click="applyTierFilter('hot')"
-              >
-                热区 ≥{{ HOT_SINCE_YEAR }}（{{ facets?.performance_tiers.hot ?? '—' }}）
-              </button>
-              <button
-                type="button"
-                class="chip"
-                :class="{ active: entityFilters.tier === 'cold' }"
-                @click="applyTierFilter('cold')"
-              >
-                历史冷档 ≤{{ HOT_SINCE_YEAR - 1 }}（{{ facets?.performance_tiers.cold ?? '—' }}）
-              </button>
-              <button
-                v-if="(facets?.pending_personnel_binding_contracts ?? 0) > 0 || entityFilters.personnel_binding === 'pending'"
-                type="button"
-                class="chip"
-                :class="{ active: entityFilters.personnel_binding === 'pending' }"
-                title="仅显示原件提取到人名但系统内重名或暂未关联到员工档案的合同"
-                @click="entityFilters.personnel_binding = entityFilters.personnel_binding === 'pending' ? 'all' : 'pending'"
-              >
-                人员待绑定（{{ facets?.pending_personnel_binding_contracts ?? 0 }}）
-              </button>
-            </template>
-
-            <Select
-              v-model:value="entityFilters.verification_status"
-              :options="verificationFilterOptions"
-              style="width: 130px"
-              aria-label="核验状态筛选"
+        <!-- Collapsible Advanced Filters Tray (Performance Contracts) -->
+        <div v-if="viewMode === 'packages' && isContractCategory && showAdvancedFilters" class="archive-adv-filters">
+          <button
+            type="button"
+            class="chip"
+            :class="{ active: entityFilters.tier === 'all' && !entityFilters.year_from && !entityFilters.year_to }"
+            @click="applyTierFilter('all')"
+          >
+            全部年份
+          </button>
+          <button
+            type="button"
+            class="chip"
+            :class="{ active: entityFilters.tier === 'hot' }"
+            @click="applyTierFilter('hot')"
+          >
+            热区 ≥{{ HOT_SINCE_YEAR }}（{{ facets?.performance_tiers.hot ?? '—' }}）
+          </button>
+          <button
+            type="button"
+            class="chip"
+            :class="{ active: entityFilters.tier === 'cold' }"
+            @click="applyTierFilter('cold')"
+          >
+            冷档 ≤{{ HOT_SINCE_YEAR - 1 }}（{{ facets?.performance_tiers.cold ?? '—' }}）
+          </button>
+          <button
+            v-if="(facets?.pending_personnel_binding_contracts ?? 0) > 0 || entityFilters.personnel_binding === 'pending'"
+            type="button"
+            class="chip"
+            :class="{ active: entityFilters.personnel_binding === 'pending' }"
+            @click="entityFilters.personnel_binding = entityFilters.personnel_binding === 'pending' ? 'all' : 'pending'"
+          >
+            人员待绑定（{{ facets?.pending_personnel_binding_contracts ?? 0 }}）
+          </button>
+          <Select
+            v-model:value="entityFilters.missing_flag"
+            :options="missingFlagFilterOptions"
+            style="width: 122px"
+            aria-label="缺件项筛选"
+          />
+          <Select
+            v-if="facets?.discipline_counts?.length"
+            v-model:value="entityFilters.discipline_tag"
+            style="width: 138px"
+            aria-label="专业标签筛选"
+          >
+            <SelectOption value="all">全部专业</SelectOption>
+            <SelectOption v-for="d in facets.discipline_counts" :key="d.tag" :value="d.tag">
+              {{ d.tag }}（{{ d.count }}）
+            </SelectOption>
+          </Select>
+          <div style="display: inline-flex; align-items: center; gap: 5px">
+            <InputNumber
+              v-model:value="entityFilters.amount_min"
+              :min="0"
+              style="width: 96px"
+              placeholder="金额起(万)"
             />
-            <Select
-              v-model:value="entityFilters.missing_flag"
-              :options="missingFlagFilterOptions"
-              style="width: 126px"
-              aria-label="缺件项筛选"
+            <span class="subtle">-</span>
+            <InputNumber
+              v-model:value="entityFilters.amount_max"
+              :min="0"
+              style="width: 96px"
+              placeholder="金额止(万)"
             />
-            <Select
-              v-if="(filterCategory === 'all' || filterCategory === 'performance_contract') && facets?.discipline_counts?.length"
-              v-model:value="entityFilters.discipline_tag"
-              style="width: 138px"
-              aria-label="专业标签筛选"
-            >
-              <SelectOption value="all">全部专业</SelectOption>
-              <SelectOption v-for="d in facets.discipline_counts" :key="d.tag" :value="d.tag">
-                {{ d.tag }}（{{ d.count }}）
-              </SelectOption>
-            </Select>
-            <template v-if="filterCategory === 'all' || filterCategory === 'performance_contract'">
-              <input
-                v-model="entityFilters.amount_min"
-                class="input mono"
-                style="width: 88px; height: 32px; font-size: 12px"
-                placeholder="金额起(万)"
-              />
-              <span class="subtle">-</span>
-              <input
-                v-model="entityFilters.amount_max"
-                class="input mono"
-                style="width: 88px; height: 32px; font-size: 12px"
-                placeholder="金额止(万)"
-              />
-            </template>
-            <Select
-              v-model:value="entityFilters.sort_by"
-              :options="sortByOptions"
-              style="width: 126px"
-              aria-label="排序方式"
-            />
-            <button type="button" class="btn btn-ghost btn-sm" @click="resetEntityFilters">重置</button>
           </div>
+          <button type="button" class="btn btn-ghost btn-sm" style="margin-left: auto" @click="resetContractFilters">
+            重置筛选
+          </button>
         </div>
       </div>
 
-      <!-- Contract-level Batch AI Recognition Bar -->
+      <!-- Single Unified Batch Bar (Warm Terracotta, shown ONLY when batchMode is active) -->
       <div
-        v-if="isSuperadmin && selectedContractIds.length > 0"
-        class="batch-bar"
-        style="background: rgba(37, 99, 235, 0.06); border-bottom: 1px solid rgba(37, 99, 235, 0.18)"
+        v-if="isSuperadmin && batchMode"
+        class="archive-unified-batch-bar"
         data-testid="contract-batch-ai-bar"
       >
-        <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
-          <Checkbox :checked="allVisibleContractsSelected" @change="toggleSelectAllVisibleContracts">
-            全选当前页（{{ visibleContractChoices.length }} 份合同）
-          </Checkbox>
-          <span class="badge badge-brand">已选 {{ selectedContractIds.length }} 份合同</span>
-          <button
-            v-if="unrecognizedVisibleContractIds.length > 0"
-            type="button"
-            class="btn btn-ghost btn-sm"
-            @click="selectUnrecognizedContracts"
-          >
-            仅选未识别（{{ unrecognizedVisibleContractIds.length }}）
-          </button>
-        </div>
-        <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
-          <button
-            type="button"
-            class="btn btn-primary btn-sm"
-            :disabled="batchVerifying"
-            data-testid="batch-verify-selected-btn"
-            title="一键将所选合同锁定为「已核定」，后续同步与 AI 批量识别不再覆盖"
-            @click="handleBatchVerifySelected"
-          >
-            <span v-if="batchVerifying" class="spinner" />
-            <Icon v-else name="check" :size="13" />
-            <span>批量核定锁定（{{ selectedContractIds.length }} 份）</span>
-          </button>
-          <button
-            type="button"
-            class="btn btn-secondary btn-sm"
-            :disabled="batchVerifying"
-            data-testid="batch-fast-review-selected-btn"
-            @click="openFastReviewForSelected"
-          >
-            <Icon name="eye" :size="13" />
-            <span>逐份快速核对</span>
-          </button>
-          <button
-            type="button"
-            class="btn btn-secondary btn-sm"
-            :disabled="batchVerifying"
-            data-testid="batch-ai-selected-btn"
-            @click="openBatchEnrichSelected"
-          >
-            <Icon name="play" :size="13" />
-            <span>AI 批量识别</span>
-          </button>
-          <button type="button" class="btn btn-ghost btn-sm" :disabled="batchVerifying" @click="selectedContractIds = []">清空选择</button>
-        </div>
+        <template v-if="viewMode === 'packages'">
+          <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
+            <Checkbox :checked="allPageEntitiesSelected" @change="toggleSelectAllPageEntities">
+              全选本页（{{ entityItems.length }} 套）
+            </Checkbox>
+            <button
+              v-if="needsReviewContractIds.length > 0"
+              type="button"
+              class="btn btn-secondary btn-sm"
+              @click="selectedEntityIds = [...needsReviewContractIds]"
+            >
+              仅选需核对（{{ needsReviewContractIds.length }}）
+            </button>
+            <button
+              v-if="strictlyUnrecognizedContractIds.length > 0"
+              type="button"
+              class="btn btn-secondary btn-sm"
+              @click="selectedEntityIds = [...strictlyUnrecognizedContractIds]"
+            >
+              仅选未识别（{{ strictlyUnrecognizedContractIds.length }}）
+            </button>
+            <span v-if="selectedEntityIds.length" class="badge badge-brand">已选 {{ selectedEntityIds.length }} 套</span>
+          </div>
+          <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
+            <template v-if="selectedContractEntityIds.length > 0">
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                :disabled="batchBusy"
+                data-testid="batch-verify-selected-btn"
+                title="一键将所选合同锁定为「已核定」，后续同步与 AI 批量识别不再覆盖"
+                @click="handleBatchVerifySelectedContracts"
+              >
+                <span v-if="batchBusy" class="spinner" />
+                <Icon v-else name="check" :size="13" />
+                <span>批量核定锁定（{{ selectedContractEntityIds.length }}）</span>
+              </button>
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
+                :disabled="batchBusy"
+                data-testid="batch-fast-review-selected-btn"
+                @click="openFastReviewForSelected"
+              >
+                <Icon name="eye" :size="13" />
+                <span>逐份快速核对</span>
+              </button>
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
+                :disabled="batchBusy"
+                data-testid="batch-ai-selected-btn"
+                @click="openBatchEnrichSelected"
+              >
+                <Icon name="play" :size="13" />
+                <span>AI 批量识别</span>
+              </button>
+            </template>
+            <template v-if="selectedEntityIds.length > 0">
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
+                :disabled="batchBusy"
+                data-testid="batch-activate-btn"
+                @click="handleBatchEntityStatus('active')"
+              >
+                批量启用
+              </button>
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
+                :disabled="batchBusy"
+                @click="handleBatchEntityStatus('inactive')"
+              >
+                批量停用
+              </button>
+              <button type="button" class="btn btn-ghost btn-sm" :disabled="batchBusy" @click="selectedEntityIds = []">
+                清空
+              </button>
+            </template>
+          </div>
+        </template>
+
+        <template v-else>
+          <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
+            <Checkbox :checked="allFilteredMaterialsSelected" @change="toggleSelectAllFilteredMaterials">
+              全选当前（{{ filteredMaterials.length }} 件）
+            </Checkbox>
+            <button
+              v-if="filteredMaterials.some((m) => m.status === 'pending_review')"
+              type="button"
+              class="btn btn-secondary btn-sm"
+              @click="selectAllPendingMaterials"
+            >
+              仅选待核（{{ filteredMaterials.filter((m) => m.status === 'pending_review').length }}）
+            </button>
+            <span v-if="selectedMaterials.length" class="badge badge-brand">已选 {{ selectedMaterials.length }} 件</span>
+          </div>
+          <div v-if="selectedMaterials.length" style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
+            <button
+              type="button"
+              class="btn btn-primary btn-sm"
+              :disabled="batchBusy"
+              data-testid="batch-activate-btn"
+              @click="handleBatchMaterialStatus('active')"
+            >
+              <Icon name="check" :size="13" />
+              <span>批量启用</span>
+            </button>
+            <button type="button" class="btn btn-secondary btn-sm" :disabled="batchBusy" @click="handleBatchMaterialStatus('inactive')">
+              批量停用
+            </button>
+            <button type="button" class="btn btn-secondary btn-sm" :disabled="batchBusy" @click="handleBatchMaterialStatus('pending_review')">
+              置为待核
+            </button>
+            <button type="button" class="btn btn-ghost btn-sm" :disabled="batchBusy" @click="selectedMaterialIds = []">
+              清空
+            </button>
+          </div>
+        </template>
       </div>
 
-      <!-- On-demand batch bar (hidden until user enters batch mode or checks items) -->
-      <div v-if="showBatchBar && filteredMaterials.length" class="batch-bar">
-        <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
-          <Checkbox :checked="allFilteredSelected" @change="toggleSelectAllFiltered">
-            全选当前（{{ filteredMaterials.length }} 件）
-          </Checkbox>
-          <button
-            v-if="filteredMaterials.some((m) => m.status === 'pending_review')"
-            type="button"
-            class="btn btn-secondary btn-sm"
-            @click="selectAllPendingFiltered"
-          >
-            仅选待核（{{ filteredMaterials.filter((m) => m.status === 'pending_review').length }}）
-          </button>
-          <span v-if="selectedItems.length" class="badge badge-brand">已选 {{ selectedItems.length }} 件</span>
-        </div>
-        <div v-if="selectedItems.length" style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
-          <button
-            type="button"
-            class="btn btn-primary btn-sm"
-            :disabled="batchUpdating"
-            data-testid="batch-activate-btn"
-            @click="handleBatchStatus('active')"
-          >
-            <Icon name="check" :size="13" />
-            <span>批量启用</span>
-          </button>
-          <button type="button" class="btn btn-secondary btn-sm" :disabled="batchUpdating" @click="handleBatchStatus('inactive')">
-            批量停用
-          </button>
-          <button type="button" class="btn btn-secondary btn-sm" :disabled="batchUpdating" @click="handleBatchStatus('pending_review')">
-            置为待核
-          </button>
-          <button type="button" class="btn btn-ghost btn-sm" @click="selectedIds = []">清空</button>
-        </div>
-      </div>
-
-      <div v-if="loading || (viewMode === 'entities' && entityLoading)" class="empty-state">
+      <!-- Loading State -->
+      <div v-if="loading || (viewMode === 'packages' && entityLoading) || (viewMode === 'files' && materialsLoading)" class="empty-state">
         <span class="spinner" /> 正在加载公司档案…
       </div>
 
-      <!-- Server-side Paginated Entity View (scales to 10k+ contracts / lazy page expansion) -->
-      <div v-else-if="viewMode === 'entities'">
+      <!-- VIEW 1: Unified Packages View (Auto-adapts to Personnel Roster / Performance Ledger / Clean Pack List) -->
+      <template v-else-if="viewMode === 'packages'">
+        <!-- Personnel Compliance Banner (when viewing Personnel category) -->
         <div
-          v-if="filterCategory === 'personnel_social_security' && personnelAlerts && (personnelAlertUrgentCount > 0 || personnelAlerts.summary.ss_unrecorded_count > 0)"
+          v-if="isPersonnelCategory && personnelAlerts && (personnelAlertUrgentCount > 0 || personnelAlerts.summary.ss_unrecorded_count > 0)"
           data-testid="personnel-compliance-banner"
-          style="padding: 10px 14px; border-bottom: 1px solid var(--border); background: var(--surface-subtle, #fafbfc)"
+          style="padding: 10px 16px; border-bottom: 1px solid var(--border-hairline); background: var(--bg-subtle)"
         >
           <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap">
             <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12.5px">
@@ -2580,157 +2217,78 @@ onMounted(loadAll);
             </div>
           </div>
         </div>
+
         <div v-if="!entityItems.length" class="empty-state">
-          暂无匹配的档案主档。可点击「重置」放宽筛选，或通过「目录同步导入 / 上传资料」入库。
+          暂无匹配的档案资料。{{ isSuperadmin ? '可放宽筛选条件，或点击右上角「添加资料」入库。' : '' }}
         </div>
-        <div v-else class="table-wrap">
+
+        <!-- Dedicated Layout A: Personnel Roster Table -->
+        <div v-else-if="isPersonnelCategory" class="table-wrap">
           <table class="table">
             <thead>
               <tr>
-                <th v-if="isSuperadmin" style="width: 38px; text-align: center">
-                  <Checkbox
-                    v-if="visibleContractChoices.length"
-                    :checked="allVisibleContractsSelected"
-                    title="全选当前页业绩合同"
-                    @change="toggleSelectAllVisibleContracts"
-                  />
+                <th v-if="isSuperadmin && batchMode" style="width: 38px; text-align: center">
+                  <Checkbox :checked="allPageEntitiesSelected" @change="toggleSelectAllPageEntities" />
                 </th>
-                <th>套包 / 项目名称</th>
-                <th style="width: 195px">核心事实</th>
-                <th style="width: 195px">齐备度 / 缺件</th>
-                <th style="width: 68px; text-align: right">原件</th>
-                <th style="width: 300px; text-align: right">维护操作</th>
+                <th>人员姓名</th>
+                <th style="width: 165px">在职 / 可派</th>
+                <th>核心证书与专业</th>
+                <th style="width: 168px">社保 / 合同</th>
+                <th style="text-align: right; width: 196px">操作</th>
               </tr>
             </thead>
             <tbody>
               <template v-for="ent in entityItems" :key="ent.entity_id">
-                <tr class="archive-roster-row" @click="toggleEntityExpand(ent.entity_id)">
-                  <td v-if="isSuperadmin" style="text-align: center" @click.stop>
-                    <Checkbox
-                      v-if="ent.category === 'performance_contract'"
-                      :checked="selectedContractIdSet.has(ent.entity_id)"
-                      aria-label="勾选参与批量 AI 识别"
-                      @change="() => toggleContractSelect(ent.entity_id)"
-                    />
+                <tr class="archive-roster-row" @click="handlePackRowClick(ent)">
+                  <td v-if="isSuperadmin && batchMode" style="text-align: center" @click.stop>
+                    <Checkbox :checked="selectedEntityIdSet.has(ent.entity_id)" @change="() => toggleEntitySelect(ent.entity_id)" />
                   </td>
                   <td>
                     <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
-                      <span v-if="filterCategory === 'all'" class="archive-cat-tag">{{ shortCategoryLabel(ent.category) }}</span>
-                      <span v-if="ent.contract_code" class="badge badge-muted mono">{{ ent.contract_code }}</span>
-                      <span style="font-weight: 600">{{ ent.title }}</span>
-                      <button
-                        v-if="ent.category === 'performance_contract' && entityFourStatus(ent).key === 'needs_review'"
-                        type="button"
-                        class="badge badge-warning review-pill-btn"
-                        :title="`${entityReviewReason(ent)}（点击左图右表快速核对）`"
-                        @click.stop="openFastReviewForSingleEntity(ent)"
-                      >
-                        需核对 ↗
-                      </button>
-                      <span
-                        v-else
-                        class="badge"
-                        :class="`badge-${entityFourStatus(ent).tone}`"
-                      >
-                        {{ entityFourStatus(ent).key === 'human_verified' ? '✓ 已核定' : entityFourStatus(ent).label }}
+                      <span style="font-weight: 600">{{ ent.person_name || ent.title }}</span>
+                      <span v-if="(ent.related_contracts_count ?? 0) > 0" class="badge badge-info">
+                        业绩 {{ ent.related_contracts_count }}
                       </span>
-                      <span v-if="ent.status === 'inactive'" class="badge badge-muted">已停用</span>
-                      <button
-                        v-if="ent.category === 'performance_contract' && (ent.pending_personnel_binding_count ?? 0) > 0"
-                        type="button"
-                        class="badge badge-warning review-pill-btn"
-                        title="合同原件识别到人名，但系统内重名或未建档，点击确认具体绑定员工"
-                        @click.stop="openCardModalForEntity(ent)"
-                      >
-                        人员待绑定 ({{ ent.pending_personnel_binding_count }})
-                      </button>
+                      <span v-if="ent.status === 'pending_review'" class="badge badge-warning">待核</span>
+                      <span v-else-if="ent.status === 'inactive'" class="badge badge-muted">已停用</span>
                     </div>
-                    <button
-                      v-if="ent.category === 'performance_contract' && entityReviewReason(ent)"
-                      type="button"
-                      class="review-reason-line"
-                      :title="entityReviewReason(ent)"
-                      @click.stop="openFastReviewForSingleEntity(ent)"
-                    >
-                      需核对：{{ entityReviewReason(ent) }}
-                    </button>
-                    <div v-if="ent.discipline_tags?.length || ent.sub_type_label" class="subtle" style="font-size: 11.5px; margin-top: 3px">
-                      <span v-if="ent.sub_type_label">{{ ent.sub_type_label }}</span>
-                      <span v-if="ent.discipline_tags?.length"> · {{ ent.discipline_tags.slice(0, 4).join(' / ') }}</span>
+                    <div v-if="ent.structured_facts?.role_title || ent.structured_facts?.birth_month" class="subtle" style="font-size: 12px">
+                      <span v-if="ent.structured_facts.role_title">{{ ent.structured_facts.role_title }}</span>
+                      <span v-if="ent.structured_facts.role_title && ent.structured_facts.birth_month"> · </span>
+                      <span v-if="ent.structured_facts.birth_month">{{ ent.structured_facts.birth_month }}</span>
                     </div>
-                  </td>
-                  <td style="font-size: 12.5px">
-                    <template v-if="ent.category === 'performance_contract'">
-                      <div v-if="ent.client_name">{{ ent.client_name }}</div>
-                      <div v-else class="subtle">业主待补</div>
-                      <div class="subtle mono" style="font-size: 12px">
-                        <span>{{ ent.sign_year ? `${ent.sign_year}年` : '年份待补' }}</span>
-                        <span> · </span>
-                        <span>{{ ent.amount_wan != null ? `${ent.amount_wan} 万元` : '金额待补' }}</span>
-                      </div>
-                      <div
-                        v-if="ent.personnel_roles?.filter((r) => r.binding_status !== 'external_ignored').length"
-                        class="subtle"
-                        style="font-size: 11.5px; margin-top: 2px"
-                      >
-                        {{
-                          ent.personnel_roles
-                            .filter((r) => r.binding_status !== 'external_ignored')
-                            .slice(0, 2)
-                            .map((r) => `${r.role_name}：${r.person_name}`)
-                            .join(' · ')
-                        }}<template v-if="ent.personnel_roles.filter((r) => r.binding_status !== 'external_ignored').length > 2">
-                          等 {{ ent.personnel_roles.filter((r) => r.binding_status !== 'external_ignored').length }} 人
-                        </template>
-                      </div>
-                    </template>
-                    <template v-else-if="ent.category === 'personnel_social_security'">
-                      <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
-                        <span class="badge" :class="`badge-${personnelStatusTag({ employment_status: ent.employment_status || 'unknown', dispatch_status: ent.dispatch_status || 'unknown' }).tone}`">
-                          {{ personnelStatusTag({ employment_status: ent.employment_status || 'unknown', dispatch_status: ent.dispatch_status || 'unknown' }).label }}
-                        </span>
-                        <span v-if="(ent.related_contracts_count ?? 0) > 0" class="badge badge-info">
-                          关联业绩 {{ ent.related_contracts_count }} 份
-                        </span>
-                      </div>
-                      <div v-if="ent.structured_facts?.current_project" class="subtle" style="font-size: 11.5px; margin-top: 2px">
-                        {{ ent.structured_facts.current_project }}
-                      </div>
-                    </template>
-                    <template v-else>
-                      <div v-if="ent.valid_through" class="mono">效期至 {{ ent.valid_through }}</div>
-                      <div v-if="validityBadge(ent.valid_through)" style="margin-top: 2px">
-                        <span class="badge" :class="`badge-${validityBadge(ent.valid_through)!.tone}`">
-                          {{ validityBadge(ent.valid_through)!.label }}
-                        </span>
-                      </div>
-                    </template>
                   </td>
                   <td>
-                    <template v-if="ent.category === 'performance_contract'">
-                      <div class="archive-dot-row">
-                        <span class="archive-check-pill" :class="{ ok: entityHasFlag(ent, 1 << 3) }">{{ entityHasFlag(ent, 1 << 3) ? '✓ 签章' : '签章' }}</span>
-                        <span class="archive-check-pill" :class="{ ok: entityHasFlag(ent, 1 << 5) }">{{ entityHasFlag(ent, 1 << 5) ? '✓ 发票' : '发票' }}</span>
-                        <span class="archive-check-pill" :class="{ ok: entityHasFlag(ent, 1 << 4) }">{{ entityHasFlag(ent, 1 << 4) ? '✓ 验收' : '验收' }}</span>
-                      </div>
-                    </template>
-                    <template v-else-if="ent.category === 'personnel_social_security'">
-                      <div class="archive-dot-row">
-                        <span class="archive-check-pill" :class="{ ok: entityHasFlag(ent, 1 << 6) }">{{ entityHasFlag(ent, 1 << 6) ? '✓ 社保' : '缺社保' }}</span>
-                        <span class="archive-check-pill" :class="{ ok: entityHasFlag(ent, 1 << 7) }">{{ entityHasFlag(ent, 1 << 7) ? '✓ 合同' : '缺合同' }}</span>
-                      </div>
-                    </template>
-                    <template v-else>
-                      <div v-if="!ent.missing_flags.length" class="badge badge-success">关键字段完整</div>
-                      <div v-else style="display: flex; gap: 4px; flex-wrap: wrap">
-                        <span v-for="mf in ent.missing_flags.slice(0, 3)" :key="mf" class="badge badge-warning">
-                          {{ MISSING_FLAG_LABELS[mf] || mf }}
-                        </span>
-                      </div>
-                    </template>
+                    <span
+                      class="badge"
+                      :class="`badge-${personnelStatusTag({ employment_status: ent.employment_status || 'unknown', dispatch_status: ent.dispatch_status || 'unknown' }).tone}`"
+                    >
+                      {{ personnelStatusTag({ employment_status: ent.employment_status || 'unknown', dispatch_status: ent.dispatch_status || 'unknown' }).label }}
+                    </span>
+                    <div v-if="ent.structured_facts?.current_project" class="subtle" style="font-size: 11.5px; margin-top: 3px">
+                      {{ ent.structured_facts.current_project }}
+                    </div>
+                    <div v-if="ent.structured_facts?.available_after" class="subtle mono" style="font-size: 11px">
+                      释放 {{ ent.structured_facts.available_after }}
+                    </div>
                   </td>
-                  <td style="text-align: right" class="mono">
-                    {{ ent.page_count }} 件
+                  <td>
+                    <div style="font-size: 13px">{{ personnelCertSummary(ent) }}</div>
+                    <div v-if="ent.valid_through && validityBadge(ent.valid_through)" style="margin-top: 3px">
+                      <span class="badge" :class="`badge-${validityBadge(ent.valid_through)!.tone}`">
+                        {{ validityBadge(ent.valid_through)!.label }}
+                      </span>
+                    </div>
+                  </td>
+                  <td title="据档案标注与页角色显示，定稿前请核对原件">
+                    <div class="archive-dot-row">
+                      <span class="archive-check-pill" :class="{ ok: entityHasFlag(ent, 1 << 6) }">
+                        {{ entityHasFlag(ent, 1 << 6) ? '✓ 社保' : '缺社保' }}
+                      </span>
+                      <span class="archive-check-pill" :class="{ ok: entityHasFlag(ent, 1 << 7) }">
+                        {{ entityHasFlag(ent, 1 << 7) ? '✓ 合同' : '缺合同' }}
+                      </span>
+                    </div>
                   </td>
                   <td style="text-align: right; white-space: nowrap" @click.stop>
                     <div class="archive-pack-actions">
@@ -2739,45 +2297,26 @@ onMounted(loadAll);
                         type="button"
                         class="btn btn-secondary btn-sm"
                         data-testid="edit-entity-card-btn"
-                        @click="openCardModalForEntity(ent)"
+                        @click="openCardModalForEntity(ent, 'info')"
                       >
-                        档案信息
+                        档案/业绩
                       </button>
-                      <button
-                        v-if="isSuperadmin && ent.category === 'performance_contract'"
-                        type="button"
-                        class="btn btn-ghost btn-sm"
-                        title="翻看原件每页分类并调整投标关键页"
-                        @click="openPdfTagger(ent.entity_id, ent.title)"
-                      >
-                        关键页
-                      </button>
-                      <button
-                        v-if="isSuperadmin && ent.category === 'performance_contract'"
-                        type="button"
-                        class="btn btn-ghost btn-sm"
-                        title="调用内网 OCR 与 AI 识别原件，自动填写档案信息、标关键页与拆专业分项"
-                        @click="openBatchEnrichSingle(ent.entity_id, ent.title)"
-                      >
-                        AI 识别
-                      </button>
-                      <button
-                        v-if="isSuperadmin && ent.category === 'personnel_social_security' && ent.group_key"
-                        type="button"
-                        class="btn btn-ghost btn-sm"
-                        title="一步上传最新月度社保证明并可选停用旧页"
-                        @click="openMonthlySsModal(ent.group_key, ent.person_name || ent.title, ent.title)"
-                      >
-                        更社保
+                      <button type="button" class="btn btn-ghost btn-sm" @click="toggleEntityExpand(ent.entity_id)">
+                        {{ ent.page_count }} 件 {{ entityExpanded[ent.entity_id] ? '▴' : '▾' }}
                       </button>
                       <Dropdown v-if="isSuperadmin" :trigger="['click']" placement="bottomRight">
                         <button type="button" class="archive-more-trigger" aria-label="更多操作">···</button>
                         <template #overlay>
                           <Menu>
-                            <MenuItem v-if="ent.category === 'performance_contract'" key="subitems" @click="openSubItemsModal(ent.entity_id, ent.title)">维护综合合同分项</MenuItem>
-                            <MenuItem v-if="ent.category === 'personnel_social_security' && ent.group_key" key="pstatus" @click="openPersonnelStatusForEntity(ent)">维护在职 / 可派状态</MenuItem>
-                            <MenuItem key="upload" @click="openUploadForEntity(ent)">补传原件到此套</MenuItem>
+                            <MenuItem v-if="ent.group_key" key="pstatus" data-testid="edit-personnel-group-status-btn" @click="openPersonnelStatusForEntity(ent)">
+                              维护在职 / 可派状态
+                            </MenuItem>
+                            <MenuItem v-if="ent.group_key" key="ss" @click="openMonthlySsModal(ent.group_key, ent.person_name || ent.title, ent.title)">
+                              更新月度社保
+                            </MenuItem>
+                            <MenuItem key="upload" @click="openUploadForEntity(ent)">补传原件到此人</MenuItem>
                             <MenuItem key="rename" @click="openRenameForEntity(ent)">重命名套包</MenuItem>
+                            <MenuDivider />
                             <MenuItem v-if="ent.status !== 'active'" key="enable" @click="handleEntityQuickStatus(ent, 'active')">整套启用</MenuItem>
                             <MenuItem v-if="ent.status === 'active'" key="disable" @click="handleEntityQuickStatus(ent, 'inactive')">整套停用</MenuItem>
                           </Menu>
@@ -2786,46 +2325,223 @@ onMounted(loadAll);
                     </div>
                   </td>
                 </tr>
-                <tr v-if="entityExpanded[ent.entity_id]">
-                  <td :colspan="isSuperadmin ? 6 : 5" style="background: var(--surface-subtle, #fafbfc); padding: 12px 16px">
+                <tr v-if="entityExpanded[ent.entity_id]" class="archive-table-expand">
+                  <td :colspan="isSuperadmin && batchMode ? 6 : 5" style="padding: 10px 16px !important">
+                    <div v-if="entityPagesLoading[ent.entity_id]" class="subtle">
+                      <span class="spinner" /> 正在按需加载原件明细…
+                    </div>
+                    <div v-else class="archive-pack-items" style="padding: 0; border-top: none; background: transparent">
+                      <div v-for="doc in groupedEntityDocs(ent.entity_id)" :key="doc.document_id" class="archive-page-row">
+                        <span class="badge badge-muted mono">{{ doc.file_format.toUpperCase() }}</span>
+                        <div class="archive-page-info">
+                          <span class="archive-page-name">{{ doc.filename }}</span>
+                          <span class="subtle mono" style="font-size: 11.5px">{{ doc.page_count }} 页</span>
+                          <span
+                            v-for="tp in doc.tagged_pages.slice(0, 6)"
+                            :key="`${doc.document_id}-${tp.page_no}`"
+                            class="badge badge-brand"
+                            style="font-size: 11px"
+                          >
+                            p{{ tp.page_no }} {{ tp.page_role }}
+                          </span>
+                        </div>
+                        <div class="archive-page-right">
+                          <button
+                            v-if="doc.material_id"
+                            type="button"
+                            class="btn btn-ghost btn-sm"
+                            @click.stop="openDetail(doc.material_id)"
+                          >
+                            详情
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  </td>
+                </tr>
+              </template>
+            </tbody>
+          </table>
+        </div>
+
+        <!-- Dedicated Layout B: Performance Contracts Ledger Table -->
+        <div v-else-if="isContractCategory" class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th v-if="isSuperadmin && batchMode" style="width: 38px; text-align: center">
+                  <Checkbox :checked="allPageEntitiesSelected" @change="toggleSelectAllPageEntities" />
+                </th>
+                <th>项目名称 / 业主</th>
+                <th style="width: 122px; text-align: right">年份 / 金额</th>
+                <th style="width: 196px">证明齐备度</th>
+                <th style="width: 120px">识别状态</th>
+                <th style="text-align: right; width: 204px">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <template v-for="ent in entityItems" :key="ent.entity_id">
+                <tr class="archive-roster-row" @click="handlePackRowClick(ent)">
+                  <td v-if="isSuperadmin && batchMode" style="text-align: center" @click.stop>
+                    <Checkbox :checked="selectedEntityIdSet.has(ent.entity_id)" @change="() => toggleEntitySelect(ent.entity_id)" />
+                  </td>
+                  <td>
+                    <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
+                      <span v-if="ent.contract_code" class="badge badge-muted mono">{{ ent.contract_code }}</span>
+                      <span style="font-weight: 600">{{ ent.title }}</span>
+                      <button
+                        v-if="(ent.pending_personnel_binding_count ?? 0) > 0"
+                        type="button"
+                        class="badge badge-warning review-pill-btn"
+                        title="合同原件识别到人名，但系统内重名或未建档，点击确认具体绑定员工"
+                        @click.stop="openCardModalForEntity(ent, 'info')"
+                      >
+                        人员待绑定 ({{ ent.pending_personnel_binding_count }})
+                      </button>
+                      <span v-if="ent.status === 'inactive'" class="badge badge-muted">已停用</span>
+                    </div>
+                    <div class="subtle" style="font-size: 12px; margin-top: 2px">
+                      <span v-if="ent.client_name">{{ ent.client_name }}</span>
+                      <span v-else>业主待补充</span>
+                      <template v-if="ent.personnel_roles?.filter((r) => r.binding_status !== 'external_ignored').length">
+                        <span> · </span>
+                        <span>
+                          {{
+                            ent.personnel_roles
+                              .filter((r) => r.binding_status !== 'external_ignored')
+                              .slice(0, 2)
+                              .map((r) => `${r.role_name}：${r.person_name}`)
+                              .join(' · ')
+                          }}
+                        </span>
+                      </template>
+                      <span v-else-if="ent.structured_facts?.project_manager_name"> · PM：{{ ent.structured_facts.project_manager_name }}</span>
+                      <span v-if="ent.discipline_tags?.length"> · {{ ent.discipline_tags.slice(0, 3).join(' / ') }}</span>
+                    </div>
+                    <button
+                      v-if="entityReviewReason(ent)"
+                      type="button"
+                      class="review-reason-line"
+                      :title="`${entityReviewReason(ent)}（点击打开左图右表快速核对）`"
+                      @click.stop="openFastReviewForSingleEntity(ent)"
+                    >
+                      需核对：{{ entityReviewReason(ent) }}
+                    </button>
+                  </td>
+                  <td style="text-align: right; white-space: nowrap" class="mono">
+                    <div style="font-size: 13px; font-weight: 600">
+                      {{ ent.amount_wan != null ? `${ent.amount_wan} 万` : '—' }}
+                    </div>
+                    <div class="subtle" style="font-size: 11.5px">
+                      {{ ent.sign_year ? `${ent.sign_year} 年` : '年份待补' }}
+                    </div>
+                  </td>
+                  <td>
+                    <div class="archive-dot-row">
+                      <span class="archive-check-pill" :class="{ ok: entityHasFlag(ent, 1 << 3) }">{{ entityHasFlag(ent, 1 << 3) ? '✓ 签章' : '签章' }}</span>
+                      <span class="archive-check-pill" :class="{ ok: entityHasFlag(ent, 1 << 5) }">{{ entityHasFlag(ent, 1 << 5) ? '✓ 发票' : '发票' }}</span>
+                      <span class="archive-check-pill" :class="{ ok: entityHasFlag(ent, 1 << 4) }">{{ entityHasFlag(ent, 1 << 4) ? '✓ 验收' : '验收' }}</span>
+                    </div>
+                  </td>
+                  <td>
+                    <button
+                      v-if="entityFourStatus(ent).key === 'needs_review'"
+                      type="button"
+                      class="badge badge-warning review-pill-btn"
+                      :title="`${entityReviewReason(ent)}（点击左图右表快速核对）`"
+                      @click.stop="openFastReviewForSingleEntity(ent)"
+                    >
+                      需核对 ↗
+                    </button>
+                    <span v-else class="badge" :class="`badge-${entityFourStatus(ent).tone}`">
+                      {{ entityFourStatus(ent).key === 'human_verified' ? '✓ 已核定' : entityFourStatus(ent).label }}
+                    </span>
+                  </td>
+                  <td style="text-align: right; white-space: nowrap" @click.stop>
+                    <div class="archive-pack-actions">
+                      <!-- Single contextual primary action per contract row -->
+                      <button
+                        v-if="isSuperadmin && entityFourStatus(ent).key === 'needs_review'"
+                        type="button"
+                        class="btn btn-secondary btn-sm"
+                        @click="openFastReviewForSingleEntity(ent)"
+                      >
+                        去核对
+                      </button>
+                      <button
+                        v-else-if="isSuperadmin && entityFourStatus(ent).key === 'unrecognized'"
+                        type="button"
+                        class="btn btn-secondary btn-sm"
+                        @click="openBatchEnrichSingle(ent.entity_id, ent.title)"
+                      >
+                        AI 识别
+                      </button>
+                      <button
+                        v-else
+                        type="button"
+                        class="btn btn-secondary btn-sm"
+                        data-testid="edit-entity-card-btn"
+                        @click="openCardModalForEntity(ent, 'info')"
+                      >
+                        档案详情
+                      </button>
+
+                      <button type="button" class="btn btn-ghost btn-sm" @click="toggleEntityExpand(ent.entity_id)">
+                        {{ ent.page_count }} 件 {{ entityExpanded[ent.entity_id] ? '▴' : '▾' }}
+                      </button>
+
+                      <Dropdown :trigger="['click']" placement="bottomRight">
+                        <button type="button" class="archive-more-trigger" aria-label="更多操作">···</button>
+                        <template #overlay>
+                          <Menu>
+                            <MenuItem key="info" @click="openCardModalForEntity(ent, 'info')">档案信息与人员绑定</MenuItem>
+                            <MenuItem key="pages" @click="openCardModalForEntity(ent, 'pages')">关键页标注</MenuItem>
+                            <MenuItem key="subitems" @click="openCardModalForEntity(ent, 'subitems')">专业分项明细</MenuItem>
+                            <template v-if="isSuperadmin">
+                              <MenuDivider />
+                              <MenuItem key="ai" @click="openBatchEnrichSingle(ent.entity_id, ent.title)">AI 识别原件</MenuItem>
+                              <MenuItem key="upload" @click="openUploadForEntity(ent)">补传原件到此套</MenuItem>
+                              <MenuItem key="rename" @click="openRenameForEntity(ent)">重命名套包</MenuItem>
+                              <MenuDivider />
+                              <MenuItem v-if="ent.status !== 'active'" key="enable" @click="handleEntityQuickStatus(ent, 'active')">整套启用</MenuItem>
+                              <MenuItem v-if="ent.status === 'active'" key="disable" @click="handleEntityQuickStatus(ent, 'inactive')">整套停用</MenuItem>
+                            </template>
+                          </Menu>
+                        </template>
+                      </Dropdown>
+                    </div>
+                  </td>
+                </tr>
+                <tr v-if="entityExpanded[ent.entity_id]" class="archive-table-expand">
+                  <td :colspan="isSuperadmin && batchMode ? 6 : 5" style="padding: 12px 16px !important">
                     <div v-if="entityPagesLoading[ent.entity_id]" class="subtle">
                       <span class="spinner" /> 正在按需加载原件明细…
                     </div>
                     <div v-else-if="entityPagesCache[ent.entity_id]" class="stack-sm">
                       <div
-                        v-if="entityPagesCache[ent.entity_id]!.sub_items.length || (isSuperadmin && ent.category === 'performance_contract')"
-                        style="margin-bottom: 4px"
+                        v-if="entityPagesCache[ent.entity_id]!.sub_items.length"
+                        style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px"
                       >
-                        <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px">
-                          <strong style="font-size: 12px">
-                            综合合同分项（{{ entityPagesCache[ent.entity_id]!.sub_items.length }}）：
-                          </strong>
-                          <button
-                            v-if="isSuperadmin && ent.category === 'performance_contract'"
-                            type="button"
-                            class="btn btn-ghost btn-sm"
-                            @click.stop="openSubItemsModal(ent.entity_id, ent.title)"
-                          >
-                            {{ entityPagesCache[ent.entity_id]!.sub_items.length ? '编辑分项' : '+ 新增分项' }}
-                          </button>
-                        </div>
-                        <ul v-if="entityPagesCache[ent.entity_id]!.sub_items.length" style="margin: 4px 0 0 16px; padding: 0; font-size: 12px">
-                          <li v-for="si in entityPagesCache[ent.entity_id]!.sub_items" :key="si.sub_item_id">
-                            <span v-if="si.discipline_tag" class="badge badge-brand" style="margin-right: 4px">{{ si.discipline_tag }}</span>
-                            {{ si.title_or_summary }}
-                            <span v-if="si.amount_wan != null" class="subtle">（{{ si.amount_wan }}万元）</span>
-                            <span v-if="si.source_pages?.length" class="subtle mono"> [p{{ si.source_pages.join(',') }}]</span>
-                          </li>
-                        </ul>
+                        <strong>专业分项：</strong>
+                        <span
+                          v-for="si in entityPagesCache[ent.entity_id]!.sub_items"
+                          :key="si.sub_item_id"
+                          class="badge badge-muted"
+                        >
+                          {{ si.discipline_tag ? `${si.discipline_tag} · ` : '' }}{{ si.title_or_summary.slice(0, 28) }}{{ si.amount_wan != null ? `（${si.amount_wan}万）` : '' }}
+                        </span>
+                        <button type="button" class="btn btn-ghost btn-sm" @click.stop="openCardModalForEntity(ent, 'subitems')">
+                          管理分项
+                        </button>
                       </div>
-                      <div class="archive-pack-items">
+                      <div class="archive-pack-items" style="padding: 0; border-top: none; background: transparent">
                         <div v-for="doc in groupedEntityDocs(ent.entity_id)" :key="doc.document_id" class="archive-page-row">
                           <span class="badge badge-muted mono">{{ doc.file_format.toUpperCase() }}</span>
                           <div class="archive-page-info">
                             <span class="archive-page-name">{{ doc.filename }}</span>
                             <span class="subtle mono" style="font-size: 11.5px">{{ doc.page_count }} 页</span>
                             <span
-                              v-for="tp in doc.tagged_pages.slice(0, 8)"
+                              v-for="tp in doc.tagged_pages.slice(0, 6)"
                               :key="`${doc.document_id}-${tp.page_no}`"
                               class="badge badge-brand"
                               style="font-size: 11px"
@@ -2833,17 +2549,17 @@ onMounted(loadAll);
                               p{{ tp.page_no }} {{ tp.page_role }}
                             </span>
                             <span v-if="doc.aux_count > 0" class="subtle" style="font-size: 11px">
-                              （另含 {{ doc.aux_count }} 页归档辅助页）
+                              （另含 {{ doc.aux_count }} 页辅助页）
                             </span>
                           </div>
                           <div class="archive-page-right">
                             <button
-                              v-if="isSuperadmin && doc.file_format === 'pdf'"
+                              v-if="doc.file_format === 'pdf'"
                               type="button"
-                              class="btn btn-secondary btn-sm"
-                              @click.stop="openPdfTagger(ent.entity_id, ent.title)"
+                              class="btn btn-ghost btn-sm"
+                              @click.stop="openCardModalForEntity(ent, 'pages')"
                             >
-                              翻页标关键页
+                              关键页
                             </button>
                             <button
                               v-if="doc.material_id"
@@ -2862,853 +2578,322 @@ onMounted(loadAll);
               </template>
             </tbody>
           </table>
-          <div style="display: flex; justify-content: space-between; align-items: center; padding: 10px 12px; font-size: 12.5px">
-            <span class="subtle">共 {{ entityTotal }} 个主档 · 第 {{ entityPage }} / {{ Math.max(1, Math.ceil(entityTotal / entityPageSize)) }} 页</span>
-            <div style="display: flex; gap: 8px">
-              <button type="button" class="btn btn-ghost btn-sm" :disabled="entityPage <= 1" @click="loadEntities(entityPage - 1)">
-                上一页
-              </button>
-              <button
-                type="button"
-                class="btn btn-ghost btn-sm"
-                :disabled="entityPage * entityPageSize >= entityTotal"
-                @click="loadEntities(entityPage + 1)"
-              >
-                下一页
-              </button>
-            </div>
-          </div>
         </div>
-      </div>
 
-      <div v-else-if="!filteredMaterials.length" class="empty-state">
-        暂无匹配的资料。{{ isSuperadmin ? '可点击右上角「上传资料」或通过「档案智能助手」批量查重入库。' : '' }}
-      </div>
-
-      <!-- Dedicated View A: Personnel Roster -->
-      <div v-else-if="viewMode === 'grouped' && filterCategory === 'personnel_social_security' && groupedViewData.groups.length" class="table-wrap">
-        <div
-          v-if="personnelAlerts && (personnelAlertUrgentCount > 0 || personnelAlerts.summary.ss_unrecorded_count > 0)"
-          data-testid="personnel-compliance-banner"
-          style="padding: 10px 14px; border-bottom: 1px solid var(--border); background: var(--surface-subtle, #fafbfc)"
-        >
-          <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap">
-            <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12.5px">
-              <strong>证照与社保合规提醒</strong>
-              <span class="subtle">（在职/返聘/外部共 {{ personnelAlerts.summary.total_personnel }} 人，截至 {{ personnelAlerts.as_of }}）</span>
-              <span v-if="personnelAlerts.summary.expired_certs" class="badge badge-danger">
-                证照已过期 {{ personnelAlerts.summary.expired_certs }}
-              </span>
-              <span v-if="personnelAlerts.summary.expiring_30" class="badge badge-warning">
-                30天内到期 {{ personnelAlerts.summary.expiring_30 }}
-              </span>
-              <span v-if="personnelAlerts.summary.expiring_60" class="badge badge-warning">
-                60天内到期 {{ personnelAlerts.summary.expiring_60 }}
-              </span>
-              <span v-if="personnelAlerts.summary.expiring_90" class="badge badge-info">
-                90天内到期 {{ personnelAlerts.summary.expiring_90 }}
-              </span>
-              <span v-if="personnelAlerts.summary.ss_gap_count" class="badge badge-danger">
-                社保断档 {{ personnelAlerts.summary.ss_gap_count }}
-              </span>
-              <span v-if="personnelAlerts.summary.ss_missing_count" class="badge badge-danger">
-                缺社保 {{ personnelAlerts.summary.ss_missing_count }}
-              </span>
-              <span v-if="personnelAlerts.summary.ss_stale_count" class="badge badge-warning">
-                社保超期未更新 {{ personnelAlerts.summary.ss_stale_count }}
-              </span>
-              <span v-if="personnelAlerts.summary.ss_unrecorded_count" class="badge badge-muted">
-                未登记时段 {{ personnelAlerts.summary.ss_unrecorded_count }}
-              </span>
-            </div>
-            <button
-              type="button"
-              class="btn btn-ghost btn-sm"
-              @click="showPersonnelAlertsDetail = !showPersonnelAlertsDetail"
-            >
-              {{ showPersonnelAlertsDetail ? '收起明细 ▴' : '展开明细 ▾' }}
-            </button>
-          </div>
-          <div v-if="showPersonnelAlertsDetail" style="margin-top: 8px; display: grid; gap: 8px; font-size: 12px">
-            <div v-if="personnelAlerts.cert_alerts.length">
-              <div style="font-weight: 600; margin-bottom: 4px">证照过期 / 临期（90天内）</div>
-              <div style="display: flex; flex-wrap: wrap; gap: 6px">
-                <button
-                  v-for="ca in personnelAlerts.cert_alerts.slice(0, 20)"
-                  :key="`${ca.entity_id}-${ca.cert_id || ca.valid_through}`"
-                  type="button"
-                  class="badge"
-                  :class="ca.severity === 'expired' ? 'badge-danger' : ca.severity === 'expiring_90' ? 'badge-info' : 'badge-warning'"
-                  style="cursor: pointer; border: 0"
-                  @click="focusPersonFromAlert(ca.person_name, ca.source_material_id)"
-                >
-                  {{ ca.person_name }} · {{ ca.cert_name }}（{{ ca.days_remaining < 0 ? `过期 ${Math.abs(ca.days_remaining)} 天` : `剩 ${ca.days_remaining} 天` }}，至 {{ ca.valid_through }}）
-                </button>
-              </div>
-            </div>
-            <div v-if="personnelAlerts.social_security_alerts.length">
-              <div style="font-weight: 600; margin-bottom: 4px">社保连续性与缺口</div>
-              <div style="display: flex; flex-wrap: wrap; gap: 6px">
-                <button
-                  v-for="(sa, idx) in personnelAlerts.social_security_alerts.slice(0, 24)"
-                  :key="`${sa.entity_id}-${sa.kind}-${idx}`"
-                  type="button"
-                  class="badge"
-                  :class="sa.severity === 'high' ? 'badge-danger' : sa.severity === 'warning' ? 'badge-warning' : 'badge-muted'"
-                  style="cursor: pointer; border: 0"
-                  @click="focusPersonFromAlert(sa.person_name, sa.source_material_id)"
-                >
-                  {{ sa.person_name }} · {{ sa.detail }}
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-        <table class="table">
-          <thead>
-            <tr>
-              <th>人员姓名</th>
-              <th style="width: 150px">在职 / 可派</th>
-              <th>核心证书与专业</th>
-              <th style="width: 184px">社保 / 合同</th>
-              <th style="text-align: right; width: 205px">操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            <template v-for="bucket in visibleGroups" :key="bucket.compositeKey">
-              <tr class="archive-roster-row" @click="toggleExpand(bucket.compositeKey)">
-                <td>
-                  <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
-                    <span style="font-weight: 600">{{ bucket.mergedFacts.person_name || bucket.group_title }}</span>
-                    <span v-if="bucket.pendingCount" class="badge badge-warning">待核 {{ bucket.pendingCount }}</span>
-                    <span v-else-if="bucket.activeCount === 0" class="badge badge-muted">已停用</span>
-                  </div>
-                  <div v-if="bucket.mergedFacts.role_title || bucket.mergedFacts.birth_month" class="subtle" style="font-size: 12px">
-                    <span v-if="bucket.mergedFacts.role_title">{{ bucket.mergedFacts.role_title }}</span>
-                    <span v-if="bucket.mergedFacts.role_title && bucket.mergedFacts.birth_month"> · </span>
-                    <span v-if="bucket.mergedFacts.birth_month">{{ bucket.mergedFacts.birth_month }}</span>
-                  </div>
-                </td>
-                <td>
-                  <span class="badge" :class="`badge-${personnelStatusTag(bucket.mergedFacts).tone}`">
-                    {{ personnelStatusTag(bucket.mergedFacts).label }}
-                  </span>
-                  <div v-if="bucket.mergedFacts.current_project" class="subtle" style="font-size: 11.5px; margin-top: 3px">
-                    {{ bucket.mergedFacts.current_project }}
-                  </div>
-                  <div v-if="bucket.mergedFacts.available_after" class="subtle mono" style="font-size: 11px">
-                    释放 {{ bucket.mergedFacts.available_after }}
-                  </div>
-                </td>
-                <td>
-                  <div style="font-size: 13px">{{ bucket.certSummary }}</div>
-                  <div v-if="bucket.earliestValidThrough && validityBadge(bucket.earliestValidThrough)" style="margin-top: 3px">
-                    <span class="badge" :class="`badge-${validityBadge(bucket.earliestValidThrough)!.tone}`">
-                      {{ validityBadge(bucket.earliestValidThrough)!.label }}
-                    </span>
-                  </div>
-                </td>
-                <td title="据档案标注与页角色显示，定稿前请核对原件">
-                  <div class="archive-dot-row">
-                    <span class="archive-check-pill" :class="{ ok: bucket.flags.social }">
-                      {{ bucket.flags.social ? '✓ 社保' : '社保待补' }}
-                    </span>
-                    <span class="archive-check-pill" :class="{ ok: bucket.flags.labor }">
-                      {{ bucket.flags.labor ? '✓ 合同' : '合同待补' }}
-                    </span>
-                  </div>
-                </td>
-                <td style="text-align: right; white-space: nowrap" @click.stop>
-                  <div class="archive-pack-actions">
-                    <button
-                      v-if="isSuperadmin"
-                      type="button"
-                      class="btn btn-secondary btn-sm"
-                      title="查看或维护该员工档案信息与名下关联业绩合同"
-                      @click="openCardModalForBucket(bucket)"
-                    >
-                      档案/业绩
-                    </button>
-                    <button
-                      v-if="isSuperadmin"
-                      type="button"
-                      class="btn btn-ghost btn-sm"
-                      data-testid="edit-personnel-group-status-btn"
-                      @click="openPersonnelStatusModal(bucket)"
-                    >
-                      维护状态
-                    </button>
-                    <button
-                      v-if="isSuperadmin"
-                      type="button"
-                      class="btn btn-ghost btn-sm"
-                      @click="openMonthlySsModal(bucket.group_key, String(bucket.mergedFacts.person_name || bucket.group_title), bucket.group_title)"
-                    >
-                      更社保
-                    </button>
-                    <button type="button" class="btn btn-ghost btn-sm" @click="toggleExpand(bucket.compositeKey)">
-                      {{ bucket.items.length }} 件 {{ expandedGroups[bucket.compositeKey] ? '▴' : '▾' }}
-                    </button>
-                    <Dropdown v-if="isSuperadmin" :trigger="['click']" placement="bottomRight">
-                      <button type="button" class="archive-more-trigger" aria-label="更多操作">···</button>
-                      <template #overlay>
-                        <Menu>
-                          <MenuItem key="upload" @click="openUploadModal(bucket.category, bucket)">补传原件到此人</MenuItem>
-                          <MenuItem key="rename" @click="openRenameModal(bucket)">重命名套包</MenuItem>
-                          <MenuItem
-                            v-if="bucket.activeCount < bucket.items.length"
-                            key="enable"
-                            :disabled="batchUpdating"
-                            @click="handleBatchStatus('active', bucket.items)"
-                          >
-                            {{ bucket.pendingCount ? `整套核对启用（${bucket.pendingCount} 件待核）` : '整套启用' }}
-                          </MenuItem>
-                          <MenuItem
-                            v-if="bucket.activeCount > 0"
-                            key="disable"
-                            :disabled="batchUpdating"
-                            @click="handleBatchStatus('inactive', bucket.items)"
-                          >
-                            整套停用
-                          </MenuItem>
-                        </Menu>
-                      </template>
-                    </Dropdown>
-                  </div>
-                </td>
-              </tr>
-              <tr v-if="expandedGroups[bucket.compositeKey]" class="archive-table-expand">
-                <td :colspan="isSuperadmin ? 6 : 5">
-                  <div class="archive-pack-items">
-                    <div v-for="item in bucket.items" :key="item.material_id" class="archive-page-row">
-                      <Checkbox
-                        v-if="showBatchBar"
-                        :checked="selectedIds.includes(item.material_id)"
-                        @change="() => toggleSelection(item.material_id)"
-                      />
-                      <button type="button" class="archive-thumb-sm" :title="`预览 ${item.name}`" @click="openPreview(item)">
-                        <img v-if="isImageFormat(item.format)" :src="thumbUrl(item)" :alt="item.name" loading="lazy" decoding="async" />
-                        <span v-else class="mono" style="font-size: 10px; font-weight: 700">{{ item.format.toUpperCase() }}</span>
+        <!-- Default Layout C: Clean 2-Line Pack List (All / Licenses / Certs / Audits / Other) -->
+        <div v-else class="archive-pack-list">
+          <div v-for="ent in entityItems" :key="ent.entity_id" class="archive-pack-row">
+            <div class="archive-pack-head" @click="handlePackRowClick(ent)">
+              <div style="display: flex; align-items: flex-start; gap: 10px; flex: 1; min-width: 0">
+                <Checkbox
+                  v-if="isSuperadmin && batchMode"
+                  style="margin-top: 2px; flex-shrink: 0"
+                  :checked="selectedEntityIdSet.has(ent.entity_id)"
+                  @click.stop
+                  @change="() => toggleEntitySelect(ent.entity_id)"
+                />
+                <div class="archive-pack-main">
+                  <div class="archive-pack-title-line">
+                    <span v-if="filterCategory === 'all'" class="archive-cat-tag">{{ shortCategoryLabel(ent.category) }}</span>
+                    <span class="archive-pack-title">{{ ent.title }}</span>
+                    <template v-if="ent.category === 'performance_contract'">
+                      <button
+                        v-if="entityFourStatus(ent).key === 'needs_review'"
+                        type="button"
+                        class="badge badge-warning review-pill-btn"
+                        :title="`${entityReviewReason(ent)}（点击打开左图右表快速核对）`"
+                        @click.stop="openFastReviewForSingleEntity(ent)"
+                      >
+                        需核对 ↗
                       </button>
-                      <div class="archive-page-info">
-                        <span class="archive-page-name">{{ item.name }}</span>
-                        <span v-if="item.structured_facts?.page_role" class="archive-page-role">{{ item.structured_facts.page_role }}</span>
-                        <span v-if="item.structured_facts?.certificate_no" class="subtle mono" style="font-size: 11.5px">{{ item.structured_facts.certificate_no }}</span>
-                      </div>
-                      <div class="archive-page-right">
-                        <span v-if="item.valid_through" class="subtle mono">至 {{ item.valid_through }}</span>
-                        <span v-if="item.status !== 'active'" class="badge" :class="`badge-${MATERIAL_STATUS_META[item.status].tone}`">
-                          {{ MATERIAL_STATUS_META[item.status].label }}
-                        </span>
-                        <button type="button" class="btn btn-ghost btn-sm" @click="openPreview(item)">预览</button>
-                        <button type="button" class="btn btn-ghost btn-sm" @click="openDetail(item.material_id)">详情</button>
-                        <button
-                          v-if="isSuperadmin"
-                          type="button"
-                          class="btn btn-sm"
-                          :class="item.status === 'pending_review' ? 'btn-primary' : 'btn-ghost'"
-                          :disabled="togglingId === item.material_id"
-                          @click="handleQuickToggleStatus(item)"
-                        >
-                          {{ quickStatusLabel(item.status) }}
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                </td>
-              </tr>
-            </template>
-          </tbody>
-        </table>
-      </div>
-
-      <!-- Dedicated View B: Performance Ledger -->
-      <div v-else-if="viewMode === 'grouped' && filterCategory === 'performance_contract' && groupedViewData.groups.length" class="table-wrap">
-        <table class="table">
-            <thead>
-              <tr>
-                <th v-if="isSuperadmin" style="width: 38px; text-align: center">
-                  <Checkbox
-                    :checked="allVisibleContractsSelected"
-                    title="全选当前页合同"
-                    @change="toggleSelectAllVisibleContracts"
-                  />
-                </th>
-                <th>项目名称 / 业主</th>
-                <th style="width: 130px; text-align: right">年份 / 金额</th>
-                <th style="width: 215px">证明齐备度</th>
-                <th style="width: 128px">识别状态</th>
-                <th style="text-align: right; width: 290px">操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              <template v-for="bucket in visibleGroups" :key="bucket.compositeKey">
-                <tr class="archive-roster-row" @click="toggleExpand(bucket.compositeKey)">
-                  <td v-if="isSuperadmin" style="text-align: center" @click.stop>
-                    <Checkbox
-                      :checked="selectedContractIdSet.has(entityIdForPerformanceBucket(bucket))"
-                      aria-label="勾选参与批量 AI 识别"
-                      @change="() => toggleContractSelect(entityIdForPerformanceBucket(bucket))"
-                    />
-                  </td>
-                  <td>
-                    <div style="font-weight: 600">{{ bucket.group_title }}</div>
-                    <div class="subtle" style="font-size: 12px">
-                      <span v-if="bucket.mergedFacts.client_name">{{ bucket.mergedFacts.client_name }}</span>
-                      <span v-else>业主待补充</span>
-                      <span v-if="bucket.mergedFacts.project_manager_name"> · PM：{{ bucket.mergedFacts.project_manager_name }}</span>
-                      <span v-if="bucket.mergedFacts.service_start_date || bucket.mergedFacts.service_end_date" class="mono">
-                        · {{ bucket.mergedFacts.service_start_date || '?' }} ~ {{ bucket.mergedFacts.service_end_date || '?' }}
+                      <span v-else class="badge" :class="`badge-${entityFourStatus(ent).tone}`">
+                        {{ entityFourStatus(ent).key === 'human_verified' ? '✓ 已核定' : entityFourStatus(ent).label }}
                       </span>
-                    </div>
-                    <button
-                      v-if="bucket.reviewReason"
-                      type="button"
-                      class="review-reason-line"
-                      :title="`${bucket.reviewReason}（点击打开左图右表快速核对）`"
-                      @click.stop="openFastReviewForSingleBucket(bucket)"
-                    >
-                      需核对：{{ bucket.reviewReason }}
-                    </button>
-                  </td>
-                <td style="text-align: right; white-space: nowrap" class="mono">
-                  <div style="font-size: 13px; font-weight: 600">
-                    {{ bucket.mergedFacts.contract_amount_wan != null && bucket.mergedFacts.contract_amount_wan !== '' ? `${bucket.mergedFacts.contract_amount_wan} 万` : '—' }}
-                  </div>
-                  <div class="subtle" style="font-size: 11.5px">
-                    {{ bucket.mergedFacts.signed_year ? `${bucket.mergedFacts.signed_year} 年` : '年份待补' }}
-                  </div>
-                </td>
-                <td title="据档案标注与页角色显示，定稿前请核对原件">
-                  <div class="archive-dot-row">
-                    <span class="archive-check-pill" :class="{ ok: bucket.flags.stamp }">{{ bucket.flags.stamp ? '✓ 签章' : '签章' }}</span>
-                    <span class="archive-check-pill" :class="{ ok: bucket.flags.invoice }">{{ bucket.flags.invoice ? '✓ 发票' : '发票' }}</span>
-                    <span class="archive-check-pill" :class="{ ok: bucket.flags.acceptance }">{{ bucket.flags.acceptance ? '✓ 验收' : '验收' }}</span>
-                  </div>
-                </td>
-                <td>
-                  <div style="display: flex; align-items: center; gap: 4px; flex-wrap: wrap">
-                    <button
-                      v-if="bucket.fourStatus.key === 'needs_review'"
-                      type="button"
-                      class="badge badge-warning review-pill-btn"
-                      :title="`${bucket.reviewReason}（点击打开左图右表快速核对）`"
-                      @click.stop="openFastReviewForSingleBucket(bucket)"
-                    >
-                      需核对 ↗
-                    </button>
+                    </template>
                     <span
-                      v-else
+                      v-else-if="ent.category === 'personnel_social_security'"
                       class="badge"
-                      :class="`badge-${bucket.fourStatus.tone}`"
+                      :class="`badge-${personnelStatusTag({ employment_status: ent.employment_status || 'unknown', dispatch_status: ent.dispatch_status || 'unknown' }).tone}`"
                     >
-                      {{ bucket.fourStatus.key === 'human_verified' ? '✓ 已核定' : bucket.fourStatus.label }}
+                      {{ personnelStatusTag({ employment_status: ent.employment_status || 'unknown', dispatch_status: ent.dispatch_status || 'unknown' }).label }}
                     </span>
-                    <span v-if="bucket.activeCount === 0" class="badge badge-muted">已停用</span>
+                    <span v-if="validityBadge(ent.valid_through)" class="badge" :class="`badge-${validityBadge(ent.valid_through)!.tone}`">
+                      {{ validityBadge(ent.valid_through)!.label }}
+                    </span>
+                    <span v-else-if="ent.category !== 'performance_contract' && ent.status === 'pending_review'" class="badge badge-warning">待核</span>
+                    <span v-else-if="ent.status === 'inactive'" class="badge badge-muted">已停用</span>
                   </div>
-                </td>
-                <td style="text-align: right; white-space: nowrap" @click.stop>
-                  <div class="archive-pack-actions">
-                    <button
-                      v-if="isSuperadmin"
-                      type="button"
-                      class="btn btn-secondary btn-sm"
-                      @click="openCardModalForBucket(bucket)"
+                  <div class="archive-pack-meta">
+                    <span class="mono">{{ ent.page_count }} 件</span>
+                    <span v-for="(seg, idx) in conciseEntityMeta(ent)" :key="idx" class="archive-pack-meta-dot">
+                      {{ seg }}
+                    </span>
+                  </div>
+                  <button
+                    v-if="ent.category === 'performance_contract' && entityReviewReason(ent)"
+                    type="button"
+                    class="review-reason-line"
+                    :title="`${entityReviewReason(ent)}（点击打开左图右表快速核对）`"
+                    @click.stop="openFastReviewForSingleEntity(ent)"
+                  >
+                    需核对：{{ entityReviewReason(ent) }}
+                  </button>
+                </div>
+              </div>
+
+              <!-- Compressed Row Actions: Max 2-3 controls per row -->
+              <div class="archive-pack-actions" @click.stop>
+                <template v-if="ent.category === 'performance_contract'">
+                  <button
+                    v-if="isSuperadmin && entityFourStatus(ent).key === 'needs_review'"
+                    type="button"
+                    class="btn btn-secondary btn-sm"
+                    @click="openFastReviewForSingleEntity(ent)"
+                  >
+                    去核对
+                  </button>
+                  <button
+                    v-else-if="isSuperadmin && entityFourStatus(ent).key === 'unrecognized'"
+                    type="button"
+                    class="btn btn-secondary btn-sm"
+                    @click="openBatchEnrichSingle(ent.entity_id, ent.title)"
+                  >
+                    AI 识别
+                  </button>
+                  <button
+                    v-else
+                    type="button"
+                    class="btn btn-secondary btn-sm"
+                    @click="openCardModalForEntity(ent, 'info')"
+                  >
+                    档案详情
+                  </button>
+                  <button type="button" class="btn btn-ghost btn-sm" @click="toggleEntityExpand(ent.entity_id)">
+                    {{ entityExpanded[ent.entity_id] ? '收起 ▴' : '查看 ▾' }}
+                  </button>
+                </template>
+
+                <template v-else-if="ent.category === 'personnel_social_security'">
+                  <button
+                    v-if="isSuperadmin"
+                    type="button"
+                    class="btn btn-secondary btn-sm"
+                    @click="openCardModalForEntity(ent, 'info')"
+                  >
+                    档案/业绩
+                  </button>
+                  <button type="button" class="btn btn-ghost btn-sm" @click="toggleEntityExpand(ent.entity_id)">
+                    {{ entityExpanded[ent.entity_id] ? '收起 ▴' : '查看 ▾' }}
+                  </button>
+                </template>
+
+                <!-- 1-item non-contract/non-personnel pack: Direct Preview (eliminates useless 1-row expand) -->
+                <template v-else-if="ent.page_count <= 1">
+                  <button
+                    type="button"
+                    class="btn btn-ghost btn-sm"
+                    :disabled="directPreviewLoadingId === ent.entity_id"
+                    @click="openDirectPreviewForEntity(ent)"
+                  >
+                    <span v-if="directPreviewLoadingId === ent.entity_id" class="spinner" />
+                    <span v-else>预览</span>
+                  </button>
+                </template>
+
+                <!-- Multi-item non-contract pack -->
+                <template v-else>
+                  <button type="button" class="btn btn-ghost btn-sm" @click="toggleEntityExpand(ent.entity_id)">
+                    {{ entityExpanded[ent.entity_id] ? '收起 ▴' : `${ent.page_count} 件 ▾` }}
+                  </button>
+                </template>
+
+                <Dropdown :trigger="['click']" placement="bottomRight">
+                  <button type="button" class="archive-more-trigger" aria-label="更多操作">···</button>
+                  <template #overlay>
+                    <Menu>
+                      <template v-if="ent.category === 'performance_contract'">
+                        <MenuItem key="info" @click="openCardModalForEntity(ent, 'info')">档案信息与人员绑定</MenuItem>
+                        <MenuItem key="pages" @click="openCardModalForEntity(ent, 'pages')">关键页标注</MenuItem>
+                        <MenuItem key="subitems" @click="openCardModalForEntity(ent, 'subitems')">专业分项明细</MenuItem>
+                        <MenuItem v-if="isSuperadmin" key="ai" @click="openBatchEnrichSingle(ent.entity_id, ent.title)">AI 识别原件</MenuItem>
+                      </template>
+                      <template v-else-if="ent.category === 'personnel_social_security'">
+                        <MenuItem v-if="isSuperadmin && ent.group_key" key="pstatus" @click="openPersonnelStatusForEntity(ent)">维护在职 / 可派状态</MenuItem>
+                        <MenuItem v-if="isSuperadmin && ent.group_key" key="ss" @click="openMonthlySsModal(ent.group_key, ent.person_name || ent.title, ent.title)">更新月度社保</MenuItem>
+                      </template>
+                      <template v-else>
+                        <MenuItem v-if="ent.page_count <= 1" key="detail" @click="openDirectDetailForEntity(ent)">查看单件详情</MenuItem>
+                        <MenuItem key="card" @click="openCardModalForEntity(ent, 'info')">编辑档案信息</MenuItem>
+                      </template>
+                      <template v-if="isSuperadmin">
+                        <MenuDivider />
+                        <MenuItem key="upload" @click="openUploadForEntity(ent)">补传原件到此套</MenuItem>
+                        <MenuItem key="rename" @click="openRenameForEntity(ent)">重命名套包</MenuItem>
+                        <MenuDivider />
+                        <MenuItem v-if="ent.status !== 'active'" key="enable" @click="handleEntityQuickStatus(ent, 'active')">整套启用</MenuItem>
+                        <MenuItem v-if="ent.status === 'active'" key="disable" @click="handleEntityQuickStatus(ent, 'inactive')">整套停用</MenuItem>
+                      </template>
+                    </Menu>
+                  </template>
+                </Dropdown>
+              </div>
+            </div>
+
+            <!-- Inline Expanded Files -->
+            <div v-if="entityExpanded[ent.entity_id]" class="archive-pack-items">
+              <div v-if="entityPagesLoading[ent.entity_id]" class="subtle" style="padding: 8px 4px">
+                <span class="spinner" /> 正在按需加载原件明细…
+              </div>
+              <template v-else>
+                <div v-for="doc in groupedEntityDocs(ent.entity_id)" :key="doc.document_id" class="archive-page-row">
+                  <span class="badge badge-muted mono">{{ doc.file_format.toUpperCase() }}</span>
+                  <div class="archive-page-info">
+                    <span class="archive-page-name">{{ doc.filename }}</span>
+                    <span class="subtle mono" style="font-size: 11.5px">{{ doc.page_count }} 页</span>
+                    <span
+                      v-for="tp in doc.tagged_pages.slice(0, 6)"
+                      :key="`${doc.document_id}-${tp.page_no}`"
+                      class="badge badge-brand"
+                      style="font-size: 11px"
                     >
-                      档案信息
-                    </button>
+                      p{{ tp.page_no }} {{ tp.page_role }}
+                    </span>
+                  </div>
+                  <div class="archive-page-right">
                     <button
-                      v-if="isSuperadmin"
+                      v-if="ent.category === 'performance_contract' && doc.file_format === 'pdf'"
                       type="button"
                       class="btn btn-ghost btn-sm"
-                      title="翻看原件每页分类并调整投标关键页"
-                      @click="openPdfTagger(entityIdForPerformanceBucket(bucket), bucket.group_title)"
+                      @click.stop="openCardModalForEntity(ent, 'pages')"
                     >
                       关键页
                     </button>
                     <button
+                      v-if="doc.material_id"
                       type="button"
                       class="btn btn-ghost btn-sm"
-                      title="查看或维护综合合同专业分项明细"
-                      @click="openSubItemsModal(entityIdForPerformanceBucket(bucket), bucket.group_title)"
+                      @click.stop="openDetail(doc.material_id)"
                     >
-                      专业分项
+                      详情
                     </button>
-                    <button
-                      v-if="isSuperadmin"
-                      type="button"
-                      class="btn btn-ghost btn-sm"
-                      title="调用内网 OCR 与 AI 识别原件，自动填写档案信息、标关键页与拆专业分项"
-                      @click="openBatchEnrichSingle(entityIdForPerformanceBucket(bucket), bucket.group_title)"
-                    >
-                      AI 识别
-                    </button>
-                    <button type="button" class="btn btn-ghost btn-sm" @click="toggleExpand(bucket.compositeKey)">
-                      {{ bucket.items.length }} 件 {{ expandedGroups[bucket.compositeKey] ? '▴' : '▾' }}
-                    </button>
-                    <Dropdown v-if="isSuperadmin" :trigger="['click']" placement="bottomRight">
-                      <button type="button" class="archive-more-trigger" aria-label="更多操作">···</button>
-                      <template #overlay>
-                        <Menu>
-                          <MenuItem key="upload" @click="openUploadModal(bucket.category, bucket)">补传原件到此套</MenuItem>
-                          <MenuItem key="rename" @click="openRenameModal(bucket)">重命名套包</MenuItem>
-                          <MenuItem
-                            v-if="bucket.activeCount < bucket.items.length"
-                            key="enable"
-                            :disabled="batchUpdating"
-                            @click="handleBatchStatus('active', bucket.items)"
-                          >
-                            {{ bucket.pendingCount ? `整套核对启用（${bucket.pendingCount} 件待核）` : '整套启用' }}
-                          </MenuItem>
-                          <MenuItem
-                            v-if="bucket.activeCount > 0"
-                            key="disable"
-                            :disabled="batchUpdating"
-                            @click="handleBatchStatus('inactive', bucket.items)"
-                          >
-                            整套停用
-                          </MenuItem>
-                        </Menu>
-                      </template>
-                    </Dropdown>
                   </div>
-                </td>
-              </tr>
-              <tr v-if="expandedGroups[bucket.compositeKey]" class="archive-table-expand">
-                <td :colspan="isSuperadmin ? 6 : 5">
-                  <div class="archive-pack-items">
-                    <div v-for="item in bucket.items" :key="item.material_id" class="archive-page-row">
-                      <Checkbox
-                        v-if="showBatchBar"
-                        :checked="selectedIds.includes(item.material_id)"
-                        @change="() => toggleSelection(item.material_id)"
-                      />
-                      <button type="button" class="archive-thumb-sm" :title="`预览 ${item.name}`" @click="openPreview(item)">
-                        <img v-if="isImageFormat(item.format)" :src="thumbUrl(item)" :alt="item.name" loading="lazy" decoding="async" />
-                        <span v-else class="mono" style="font-size: 10px; font-weight: 700">{{ item.format.toUpperCase() }}</span>
-                      </button>
-                      <div class="archive-page-info">
-                        <span class="archive-page-name">{{ item.name }}</span>
-                        <span v-if="item.structured_facts?.page_role" class="archive-page-role">{{ item.structured_facts.page_role }}</span>
-                        <span v-if="item.selection?.pages?.length" class="badge badge-brand mono" style="font-size: 11px">
-                          核心页 p{{ item.selection.pages.slice(0, 8).join(',') }}{{ item.selection.pages.length > 8 ? '…' : '' }}
-                        </span>
-                      </div>
-                      <div class="archive-page-right">
-                        <span v-if="item.status !== 'active'" class="badge" :class="`badge-${MATERIAL_STATUS_META[item.status].tone}`">
-                          {{ MATERIAL_STATUS_META[item.status].label }}
-                        </span>
-                        <button
-                          v-if="isSuperadmin && item.format === 'pdf'"
-                          type="button"
-                          class="btn btn-secondary btn-sm"
-                          @click="openPdfTagger(entityIdForPerformanceBucket(bucket), bucket.group_title)"
-                        >
-                          翻页/标页
-                        </button>
-                        <button type="button" class="btn btn-ghost btn-sm" @click="openPreview(item)">预览</button>
-                        <button type="button" class="btn btn-ghost btn-sm" @click="openDetail(item.material_id)">详情</button>
-                        <button
-                          v-if="isSuperadmin"
-                          type="button"
-                          class="btn btn-sm"
-                          :class="item.status === 'pending_review' ? 'btn-primary' : 'btn-ghost'"
-                          :disabled="togglingId === item.material_id"
-                          @click="handleQuickToggleStatus(item)"
-                        >
-                          {{ quickStatusLabel(item.status) }}
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                </td>
-              </tr>
-            </template>
-          </tbody>
-        </table>
-      </div>
-
-      <!-- Default Grouped View: Clean collapsible 2-line pack list -->
-      <div v-else-if="viewMode === 'grouped'" class="archive-pack-list">
-        <div v-for="bucket in visibleGroups" :key="bucket.compositeKey" class="archive-pack-row">
-          <div class="archive-pack-head" @click="toggleExpand(bucket.compositeKey)">
-            <div style="display: flex; align-items: flex-start; gap: 10px; flex: 1; min-width: 0">
-              <Checkbox
-                v-if="isSuperadmin && bucket.category === 'performance_contract'"
-                style="margin-top: 2px; flex-shrink: 0"
-                :checked="selectedContractIdSet.has(entityIdForPerformanceBucket(bucket))"
-                aria-label="勾选参与批量 AI 识别"
-                @click.stop
-                @change="() => toggleContractSelect(entityIdForPerformanceBucket(bucket))"
-              />
-              <div class="archive-pack-main">
-                <div class="archive-pack-title-line">
-                  <span v-if="filterCategory === 'all'" class="archive-cat-tag">{{ shortCategoryLabel(bucket.category) }}</span>
-                  <span class="archive-pack-title">{{ bucket.group_title }}</span>
-                  <template v-if="bucket.category === 'performance_contract'">
-                    <button
-                      v-if="bucket.fourStatus.key === 'needs_review'"
-                      type="button"
-                      class="badge badge-warning review-pill-btn"
-                      :title="`${bucket.reviewReason}（点击打开左图右表快速核对）`"
-                      @click.stop="openFastReviewForSingleBucket(bucket)"
-                    >
-                      需核对 ↗
-                    </button>
-                    <span
-                      v-else
-                      class="badge"
-                      :class="`badge-${bucket.fourStatus.tone}`"
-                    >
-                      {{ bucket.fourStatus.key === 'human_verified' ? '✓ 已核定' : bucket.fourStatus.label }}
-                    </span>
-                  </template>
-                  <span
-                    v-if="bucket.category === 'personnel_social_security'"
-                    class="badge"
-                    :class="`badge-${personnelStatusTag(bucket.mergedFacts).tone}`"
-                  >
-                    {{ personnelStatusTag(bucket.mergedFacts).label }}
-                  </span>
-                  <span v-if="bucket.expiringCount" class="badge badge-danger">效期预警</span>
-                  <span v-else-if="bucket.category !== 'performance_contract' && bucket.pendingCount" class="badge badge-warning">待核 {{ bucket.pendingCount }}</span>
-                  <span v-else-if="bucket.activeCount === 0" class="badge badge-muted">已停用</span>
                 </div>
-                <div class="archive-pack-meta">
-                  <span class="mono">{{ bucket.items.length }} 件</span>
-                  <span
-                    v-for="(seg, idx) in concisePackFacts(bucket)"
-                    :key="idx"
-                    class="archive-pack-meta-dot"
-                  >
-                    {{ seg }}
-                  </span>
-                  <span v-if="bucket.earliestValidThrough && bucket.category !== 'performance_contract'" class="archive-pack-meta-dot mono">
-                    效期至 {{ bucket.earliestValidThrough }}
-                  </span>
-                </div>
-                <button
-                  v-if="bucket.category === 'performance_contract' && bucket.reviewReason"
-                  type="button"
-                  class="review-reason-line"
-                  :title="`${bucket.reviewReason}（点击打开左图右表快速核对）`"
-                  @click.stop="openFastReviewForSingleBucket(bucket)"
-                >
-                  需核对：{{ bucket.reviewReason }}
-                </button>
-              </div>
-            </div>
-
-            <div class="archive-pack-actions" @click.stop>
-              <button
-                v-if="isSuperadmin && bucket.category === 'performance_contract'"
-                type="button"
-                class="btn btn-secondary btn-sm"
-                @click="openCardModalForBucket(bucket)"
-              >
-                档案信息
-              </button>
-              <button
-                v-if="isSuperadmin && bucket.category === 'performance_contract'"
-                type="button"
-                class="btn btn-ghost btn-sm"
-                title="翻看原件每页分类并调整投标关键页"
-                @click="openPdfTagger(entityIdForPerformanceBucket(bucket), bucket.group_title)"
-              >
-                关键页
-              </button>
-              <button
-                v-if="bucket.category === 'performance_contract'"
-                type="button"
-                class="btn btn-ghost btn-sm"
-                title="查看或维护综合合同专业分项明细"
-                @click="openSubItemsModal(entityIdForPerformanceBucket(bucket), bucket.group_title)"
-              >
-                专业分项
-              </button>
-              <button
-                v-if="isSuperadmin && bucket.category === 'performance_contract'"
-                type="button"
-                class="btn btn-ghost btn-sm"
-                title="调用内网 OCR 与 AI 识别原件，自动填写档案信息、标关键页与拆专业分项"
-                @click="openBatchEnrichSingle(entityIdForPerformanceBucket(bucket), bucket.group_title)"
-              >
-                AI 识别
-              </button>
-              <button
-                v-if="isSuperadmin && bucket.category === 'personnel_social_security'"
-                type="button"
-                class="btn btn-secondary btn-sm"
-                data-testid="edit-personnel-group-status-btn"
-                @click="openPersonnelStatusModal(bucket)"
-              >
-                维护状态
-              </button>
-              <button type="button" class="btn btn-ghost btn-sm" @click="toggleExpand(bucket.compositeKey)">
-                {{ expandedGroups[bucket.compositeKey] ? '收起 ▴' : '查看 ▾' }}
-              </button>
-              <Dropdown v-if="isSuperadmin" :trigger="['click']" placement="bottomRight">
-                <button type="button" class="archive-more-trigger" aria-label="更多操作">···</button>
-                <template #overlay>
-                  <Menu>
-                    <MenuItem key="upload" @click="openUploadModal(bucket.category, bucket)">补传原件到此套</MenuItem>
-                    <MenuItem key="rename" @click="openRenameModal(bucket)">重命名套包</MenuItem>
-                    <MenuItem
-                      v-if="bucket.activeCount < bucket.items.length"
-                      key="enable"
-                      :disabled="batchUpdating"
-                      @click="handleBatchStatus('active', bucket.items)"
-                    >
-                      {{ bucket.pendingCount ? `整套核对启用（${bucket.pendingCount} 件待核）` : '整套启用' }}
-                    </MenuItem>
-                    <MenuItem
-                      v-if="bucket.activeCount > 0"
-                      key="disable"
-                      :disabled="batchUpdating"
-                      @click="handleBatchStatus('inactive', bucket.items)"
-                    >
-                      整套停用
-                    </MenuItem>
-                  </Menu>
-                </template>
-              </Dropdown>
-            </div>
-          </div>
-
-          <div v-if="expandedGroups[bucket.compositeKey]" class="archive-pack-items">
-            <div v-for="item in bucket.items" :key="item.material_id" class="archive-page-row">
-              <Checkbox
-                v-if="showBatchBar"
-                :checked="selectedIds.includes(item.material_id)"
-                @change="() => toggleSelection(item.material_id)"
-              />
-              <button type="button" class="archive-thumb-sm" :title="`预览 ${item.name}`" @click="openPreview(item)">
-                <img v-if="isImageFormat(item.format)" :src="thumbUrl(item)" :alt="item.name" loading="lazy" />
-                <span v-else class="mono" style="font-size: 10px; font-weight: 700">{{ item.format.toUpperCase() }}</span>
-              </button>
-              <div class="archive-page-info">
-                <span class="archive-page-name">{{ item.name }}</span>
-                <span v-if="item.structured_facts?.page_role" class="archive-page-role">{{ item.structured_facts.page_role }}</span>
-                <span v-if="item.selection?.pages?.length" class="badge badge-brand mono" style="font-size: 11px">
-                  核心页 p{{ item.selection.pages.slice(0, 8).join(',') }}{{ item.selection.pages.length > 8 ? '…' : '' }}
-                </span>
-              </div>
-              <div class="archive-page-right">
-                <span v-if="item.valid_through" class="subtle mono">至 {{ item.valid_through }}</span>
-                <span v-if="validityBadge(item.valid_through)" class="badge" :class="`badge-${validityBadge(item.valid_through)!.tone}`">
-                  {{ validityBadge(item.valid_through)!.label }}
-                </span>
-                <span v-if="item.status !== 'active'" class="badge" :class="`badge-${MATERIAL_STATUS_META[item.status].tone}`">
-                  {{ MATERIAL_STATUS_META[item.status].label }}
-                </span>
-                <button
-                  v-if="isSuperadmin && bucket.category === 'performance_contract' && item.format === 'pdf'"
-                  type="button"
-                  class="btn btn-secondary btn-sm"
-                  @click="openPdfTagger(entityIdForPerformanceBucket(bucket), bucket.group_title)"
-                >
-                  翻页/标页
-                </button>
-                <button type="button" class="btn btn-ghost btn-sm" @click="openPreview(item)">预览</button>
-                <button type="button" class="btn btn-ghost btn-sm" @click="openDetail(item.material_id)">详情</button>
-                <button
-                  v-if="isSuperadmin"
-                  type="button"
-                  class="btn btn-sm"
-                  :class="item.status === 'pending_review' ? 'btn-primary' : 'btn-ghost'"
-                  :disabled="togglingId === item.material_id"
-                  @click="handleQuickToggleStatus(item)"
-                >
-                  {{ quickStatusLabel(item.status) }}
-                </button>
-              </div>
+              </template>
             </div>
           </div>
         </div>
 
-        <!-- Standalone ungrouped materials (shown cleanly inline, same low density) -->
-        <div v-for="item in groupedViewData.standalone" :key="item.material_id" class="archive-pack-row">
-          <div class="archive-pack-head" @click="openPreview(item)">
-            <div style="display: flex; align-items: center; gap: 12px; flex: 1; min-width: 0">
-              <Checkbox
-                v-if="showBatchBar"
-                :checked="selectedIds.includes(item.material_id)"
-                @click.stop
-                @change="() => toggleSelection(item.material_id)"
-              />
-              <button type="button" class="archive-thumb-sm" :title="`预览 ${item.name}`" @click.stop="openPreview(item)">
-                <img v-if="isImageFormat(item.format)" :src="thumbUrl(item)" :alt="item.name" loading="lazy" />
-                <span v-else class="mono" style="font-size: 10px; font-weight: 700">{{ item.format.toUpperCase() }}</span>
-              </button>
-              <div class="archive-pack-main">
-                <div class="archive-pack-title-line">
-                  <span v-if="filterCategory === 'all'" class="archive-cat-tag">{{ shortCategoryLabel(item.category) }}</span>
-                  <span class="archive-pack-title">{{ item.name }}</span>
-                  <span v-if="validityBadge(item.valid_through)" class="badge" :class="`badge-${validityBadge(item.valid_through)!.tone}`">
-                    {{ validityBadge(item.valid_through)!.label }}
-                  </span>
+        <!-- Unified Server-side Pagination Bar -->
+        <div
+          v-if="entityTotal > entityPageSize"
+          style="display: flex; justify-content: space-between; align-items: center; padding: 11px 18px; border-top: 1px solid var(--border-hairline); font-size: 12.5px"
+        >
+          <span class="subtle">
+            共 {{ entityTotal }} 套 · 第 {{ entityPage }} / {{ Math.max(1, Math.ceil(entityTotal / entityPageSize)) }} 页
+          </span>
+          <div style="display: flex; gap: 8px">
+            <button type="button" class="btn btn-secondary btn-sm" :disabled="entityPage <= 1" @click="loadEntities(entityPage - 1)">
+              上一页
+            </button>
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm"
+              :disabled="entityPage * entityPageSize >= entityTotal"
+              @click="loadEntities(entityPage + 1)"
+            >
+              下一页
+            </button>
+          </div>
+        </div>
+      </template>
+
+      <!-- VIEW 2: Flat Single-File Table View -->
+      <template v-else>
+        <div v-if="!filteredMaterials.length" class="empty-state">
+          暂无匹配的单件原件。
+        </div>
+        <div v-else class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th v-if="isSuperadmin && batchMode" style="width: 38px; text-align: center">
+                  <Checkbox :checked="allFilteredMaterialsSelected" @change="toggleSelectAllFilteredMaterials" />
+                </th>
+                <th>资料名称与所属套包</th>
+                <th style="width: 108px">分类</th>
+                <th style="width: 130px">有效期</th>
+                <th style="width: 82px">状态</th>
+                <th style="text-align: right; width: 196px">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="item in visibleTableMaterials" :key="item.material_id">
+                <td v-if="isSuperadmin && batchMode" style="text-align: center">
+                  <Checkbox :checked="selectedMaterialIdSet.has(item.material_id)" @change="() => toggleMaterialSelect(item.material_id)" />
+                </td>
+                <td>
+                  <div style="display: flex; align-items: center; gap: 10px">
+                    <button type="button" class="archive-thumb-sm" :title="`预览 ${item.name}`" @click="openPreview(item)">
+                      <img v-if="isImageFormat(item.format)" :src="thumbUrl(item)" :alt="item.name" loading="lazy" decoding="async" />
+                      <span v-else class="mono" style="font-size: 10px; font-weight: 700">{{ item.format.toUpperCase() }}</span>
+                    </button>
+                    <div style="min-width: 0">
+                      <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
+                        <span style="font-weight: 600">{{ item.name }}</span>
+                        <span v-if="item.structured_facts?.page_role" class="archive-page-role">{{ item.structured_facts.page_role }}</span>
+                      </div>
+                      <div v-if="item.group_title || item.group_key" class="subtle" style="font-size: 12px">
+                        {{ item.group_title || item.group_key }}
+                      </div>
+                    </div>
+                  </div>
+                </td>
+                <td><span class="archive-cat-tag">{{ shortCategoryLabel(item.category) }}</span></td>
+                <td class="mono" style="font-size: 12px">
+                  <span v-if="item.valid_through" class="subtle">至 {{ item.valid_through }}</span>
+                  <span v-else class="subtle">—</span>
+                  <div v-if="validityBadge(item.valid_through)" style="margin-top: 2px">
+                    <span class="badge" :class="`badge-${validityBadge(item.valid_through)!.tone}`">
+                      {{ validityBadge(item.valid_through)!.label }}
+                    </span>
+                  </div>
+                </td>
+                <td>
                   <span v-if="item.status !== 'active'" class="badge" :class="`badge-${MATERIAL_STATUS_META[item.status].tone}`">
                     {{ MATERIAL_STATUS_META[item.status].label }}
                   </span>
-                </div>
-                <div class="archive-pack-meta">
-                  <span>单件原件</span>
-                  <span v-if="item.valid_through" class="archive-pack-meta-dot mono">效期至 {{ item.valid_through }}</span>
-                  <span v-for="pill in formatStructuredFactPills(materialDisplayFacts(item)).slice(0, 2)" :key="pill.key" class="archive-pack-meta-dot">
-                    {{ pill.text }}
-                  </span>
-                </div>
-              </div>
-            </div>
-            <div class="archive-pack-actions" @click.stop>
-              <button type="button" class="btn btn-ghost btn-sm" @click="openPreview(item)">预览</button>
-              <button type="button" class="btn btn-ghost btn-sm" @click="openDetail(item.material_id)">详情</button>
-              <button
-                v-if="isSuperadmin"
-                type="button"
-                class="btn btn-sm"
-                :class="item.status === 'pending_review' ? 'btn-primary' : 'btn-ghost'"
-                :disabled="togglingId === item.material_id"
-                @click="handleQuickToggleStatus(item)"
-              >
-                {{ quickStatusLabel(item.status) }}
-              </button>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <!-- Flat Single-Page Table View (calm, 5 columns, technical fields inside Detail modal) -->
-      <div v-else class="table-wrap">
-        <table class="table">
-          <thead>
-            <tr>
-              <th v-if="showBatchBar" style="width: 34px" />
-              <th>资料名称与所属套包</th>
-              <th style="width: 108px">分类</th>
-              <th style="width: 130px">有效期</th>
-              <th style="width: 82px">状态</th>
-              <th style="text-align: right; width: 196px">操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="item in visibleTableMaterials" :key="item.material_id">
-              <td v-if="showBatchBar" style="padding-right: 4px">
-                <Checkbox :checked="selectedIdSet.has(item.material_id)" @change="() => toggleSelection(item.material_id)" />
-              </td>
-              <td>
-                <div style="display: flex; align-items: center; gap: 10px">
-                  <button type="button" class="archive-thumb-sm" :title="`预览 ${item.name}`" @click="openPreview(item)">
-                    <img v-if="isImageFormat(item.format)" :src="thumbUrl(item)" :alt="item.name" loading="lazy" decoding="async" />
-                    <span v-else class="mono" style="font-size: 10px; font-weight: 700">{{ item.format.toUpperCase() }}</span>
+                  <span v-else class="subtle" style="font-size: 12.5px">已启用</span>
+                </td>
+                <td style="text-align: right; white-space: nowrap">
+                  <button type="button" class="btn btn-ghost btn-sm" @click="openPreview(item)">预览</button>
+                  <button type="button" class="btn btn-ghost btn-sm" @click="openDetail(item.material_id)">详情</button>
+                  <button
+                    v-if="isSuperadmin"
+                    type="button"
+                    class="btn btn-sm"
+                    :class="item.status === 'pending_review' ? 'btn-primary' : 'btn-ghost'"
+                    :disabled="togglingId === item.material_id"
+                    @click="handleQuickToggleStatus(item)"
+                  >
+                    {{ quickStatusLabel(item.status) }}
                   </button>
-                  <div style="min-width: 0">
-                    <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
-                      <span style="font-weight: 600">{{ item.name }}</span>
-                      <span v-if="item.structured_facts?.page_role" class="archive-page-role">{{ item.structured_facts.page_role }}</span>
-                    </div>
-                    <div v-if="item.group_title || item.group_key" class="subtle" style="font-size: 12px">
-                      {{ item.group_title || item.group_key }}
-                    </div>
-                  </div>
-                </div>
-              </td>
-              <td><span class="archive-cat-tag">{{ shortCategoryLabel(item.category) }}</span></td>
-              <td class="mono" style="font-size: 12px">
-                <span v-if="item.valid_through" class="subtle">至 {{ item.valid_through }}</span>
-                <span v-else class="subtle">—</span>
-                <div v-if="validityBadge(item.valid_through)" style="margin-top: 2px">
-                  <span class="badge" :class="`badge-${validityBadge(item.valid_through)!.tone}`">
-                    {{ validityBadge(item.valid_through)!.label }}
-                  </span>
-                </div>
-              </td>
-              <td>
-                <span v-if="item.status !== 'active'" class="badge" :class="`badge-${MATERIAL_STATUS_META[item.status].tone}`">
-                  {{ MATERIAL_STATUS_META[item.status].label }}
-                </span>
-                <span v-else class="subtle" style="font-size: 12.5px">已启用</span>
-              </td>
-              <td style="text-align: right; white-space: nowrap">
-                <button type="button" class="btn btn-ghost btn-sm" @click="openPreview(item)">预览</button>
-                <button type="button" class="btn btn-ghost btn-sm" @click="openDetail(item.material_id)">详情</button>
-                <button
-                  v-if="isSuperadmin"
-                  type="button"
-                  class="btn btn-sm"
-                  :class="item.status === 'pending_review' ? 'btn-primary' : 'btn-ghost'"
-                  :disabled="togglingId === item.material_id"
-                  @click="handleQuickToggleStatus(item)"
-                >
-                  {{ quickStatusLabel(item.status) }}
-                </button>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-        <div
-          v-if="remainingTableMaterials > 0"
-          style="display: flex; justify-content: center; gap: 8px; padding: 12px; border-top: 1px solid var(--border-hairline)"
-        >
-          <button type="button" class="btn btn-secondary btn-sm" @click="visibleTableCount += TABLE_PAGE_SIZE">
-            加载更多（剩余 {{ remainingTableMaterials }} 件）
-          </button>
-          <button type="button" class="btn btn-ghost btn-sm" @click="visibleTableCount = filteredMaterials.length">
-            显示全部 {{ filteredMaterials.length }} 件
-          </button>
-        </div>
-      </div>
-
-      <div
-        v-if="viewMode === 'grouped' && remainingGroups > 0"
-        style="display: flex; justify-content: center; gap: 8px; padding: 12px; border-top: 1px solid var(--border-hairline)"
-      >
-        <button type="button" class="btn btn-secondary btn-sm" @click="visibleGroupCount += GROUP_PAGE_SIZE">
-          加载更多套包（剩余 {{ remainingGroups }} 套）
-        </button>
-        <button type="button" class="btn btn-ghost btn-sm" @click="visibleGroupCount = groupedViewData.groups.length">
-          显示全部 {{ groupedViewData.groups.length }} 套
-        </button>
-      </div>
-
-      <!-- Standalone ungrouped items appended below Roster/Ledger when in specialized category view -->
-      <div
-        v-if="viewMode === 'grouped' && (filterCategory === 'personnel_social_security' || filterCategory === 'performance_contract') && groupedViewData.groups.length && groupedViewData.standalone.length"
-        class="archive-pack-list"
-        style="border-top: 1px solid var(--border-hairline)"
-      >
-        <div style="padding: 8px 18px; font-size: 12px; color: var(--ink-muted); background: var(--bg-subtle)">
-          未归套单件（{{ groupedViewData.standalone.length }}）
-        </div>
-        <div v-for="item in groupedViewData.standalone" :key="item.material_id" class="archive-pack-row">
-          <div class="archive-pack-head" @click="openPreview(item)">
-            <div style="display: flex; align-items: center; gap: 10px">
-              <button type="button" class="archive-thumb-sm" @click.stop="openPreview(item)">
-                <img v-if="isImageFormat(item.format)" :src="thumbUrl(item)" :alt="item.name" loading="lazy" />
-                <span v-else class="mono" style="font-size: 10px; font-weight: 700">{{ item.format.toUpperCase() }}</span>
-              </button>
-              <span class="archive-page-name">{{ item.name }}</span>
-            </div>
-            <div class="archive-pack-actions" @click.stop>
-              <span v-if="item.status !== 'active'" class="badge" :class="`badge-${MATERIAL_STATUS_META[item.status].tone}`">
-                {{ MATERIAL_STATUS_META[item.status].label }}
-              </span>
-              <button type="button" class="btn btn-ghost btn-sm" @click="openPreview(item)">预览</button>
-              <button type="button" class="btn btn-ghost btn-sm" @click="openDetail(item.material_id)">详情</button>
-              <button
-                v-if="isSuperadmin"
-                type="button"
-                class="btn btn-sm"
-                :class="item.status === 'pending_review' ? 'btn-primary' : 'btn-ghost'"
-                :disabled="togglingId === item.material_id"
-                @click="handleQuickToggleStatus(item)"
-              >
-                {{ quickStatusLabel(item.status) }}
-              </button>
-            </div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+          <div
+            v-if="remainingTableMaterials > 0"
+            style="display: flex; justify-content: center; gap: 8px; padding: 12px; border-top: 1px solid var(--border-hairline)"
+          >
+            <button type="button" class="btn btn-secondary btn-sm" @click="visibleTableCount += TABLE_PAGE_SIZE">
+              加载更多（剩余 {{ remainingTableMaterials }} 件）
+            </button>
+            <button type="button" class="btn btn-ghost btn-sm" @click="visibleTableCount = filteredMaterials.length">
+              显示全部 {{ filteredMaterials.length }} 件
+            </button>
           </div>
         </div>
-      </div>
+      </template>
     </div>
 
     <!-- Tab 2: Fixed Company Profile -->
@@ -3744,11 +2929,9 @@ onMounted(loadAll);
                   {{ field.label }}
                   <span v-if="field.core && !profileDraft[field.key]" style="color: var(--warning); font-weight: 500">（建议填写）</span>
                 </label>
-                <input
+                <Input
                   :id="`prof-${field.key}`"
-                  v-model="profileDraft[field.key]"
-                  class="input"
-                  type="text"
+                  v-model:value="profileDraft[field.key]"
                   :placeholder="field.placeholder"
                 />
                 <span v-if="profile.sources?.[field.key]" class="field-hint">来源：{{ profile.sources[field.key] }}</span>
@@ -3758,11 +2941,9 @@ onMounted(loadAll);
 
           <div class="field">
             <label class="field-label" for="prof-source-note">本次修订来源说明（新增或修改字段时必填）</label>
-            <input
+            <Input
               id="prof-source-note"
-              v-model="profileSourceNote"
-              class="input"
-              type="text"
+              v-model:value="profileSourceNote"
               placeholder="例如：核对 2026 年营业执照副本及开户许可证原件"
             />
           </div>
@@ -3795,7 +2976,7 @@ onMounted(loadAll);
     <!-- Tab 4: Company Standard Letter / Commitment Templates -->
     <CompanyLetterTemplatesPanel v-else-if="activeTab === 'letters'" />
 
-    <!-- Simplified Upload Modal (advanced facts & technical options folded cleanly) -->
+    <!-- Upload Modal (100% Ant Design Form Controls & Collapse) -->
     <div v-if="showUploadModal" class="modal-backdrop" @click.self="showUploadModal = false">
       <div class="modal-panel wide" role="dialog" aria-modal="true" aria-label="上传公司资料">
         <div class="modal-header">
@@ -3860,8 +3041,8 @@ onMounted(loadAll);
             </div>
             <div class="field">
               <label class="field-label">{{ uploadFiles.length > 1 ? '单件命名' : '资料名称 *' }}</label>
-              <input v-if="uploadFiles.length <= 1" v-model="uploadForm.name" class="input" placeholder="例如：营业执照副本（2026）" />
-              <input v-else class="input" disabled value="自动采用各原件文件名" />
+              <Input v-if="uploadFiles.length <= 1" v-model:value="uploadForm.name" placeholder="例如：营业执照副本（2026）" />
+              <Input v-else disabled value="自动采用各原件文件名" />
             </div>
           </div>
 
@@ -3885,7 +3066,7 @@ onMounted(loadAll);
                       : '套包名称（留空为单件）'
                 }}
               </label>
-              <input v-model="uploadForm.group_title" class="input" placeholder="例如：2026 酒泉阴保合同 / 王力志 · 人员资质" />
+              <Input v-model:value="uploadForm.group_title" placeholder="例如：2026 酒泉阴保合同 / 王力志 · 人员资质" />
             </div>
           </div>
 
@@ -3915,91 +3096,107 @@ onMounted(loadAll);
             </div>
           </div>
 
-          <details class="fold-section">
-            <summary>{{ shortCategoryLabel(uploadForm.category) }} · 关键筛选信息（选填）</summary>
-            <div class="grid-2">
-              <div v-for="spec in STRUCTURED_FACT_SCHEMAS[uploadForm.category]" :key="spec.key" class="field">
-                <div v-if="spec.kind === 'boolean'" style="margin-top: 22px">
-                  <Checkbox
-                    :checked="Boolean(uploadFacts[spec.key])"
-                    @update:checked="(v) => (uploadFacts[spec.key] = Boolean(v))"
-                  >
-                    {{ spec.label }}
-                  </Checkbox>
+          <Collapse v-model:activeKey="uploadCollapseKeys" class="w1-collapse">
+            <CollapsePanel key="facts" :header="`${shortCategoryLabel(uploadForm.category)} · 关键筛选信息（选填）`">
+              <div class="grid-2">
+                <div v-for="spec in STRUCTURED_FACT_SCHEMAS[uploadForm.category]" :key="spec.key" class="field">
+                  <div v-if="spec.kind === 'boolean'" style="margin-top: 22px">
+                    <Checkbox
+                      :checked="Boolean(uploadFacts[spec.key])"
+                      @update:checked="(v) => (uploadFacts[spec.key] = Boolean(v))"
+                    >
+                      {{ spec.label }}
+                    </Checkbox>
+                  </div>
+                  <template v-else>
+                    <label class="field-label" :for="`upload-fact-${spec.key}`">{{ spec.label }}</label>
+                    <Select
+                      v-if="spec.kind === 'select'"
+                      :id="`upload-fact-${spec.key}`"
+                      :value="uploadFacts[spec.key] == null ? '' : String(uploadFacts[spec.key])"
+                      style="width: 100%"
+                      @update:value="(v) => (uploadFacts[spec.key] = String(v ?? ''))"
+                    >
+                      <SelectOption v-for="option in spec.options" :key="option.value" :value="option.value">{{ option.label }}</SelectOption>
+                    </Select>
+                    <DatePicker
+                      v-else-if="spec.kind === 'date'"
+                      :id="`upload-fact-${spec.key}`"
+                      :value="uploadFacts[spec.key] ? String(uploadFacts[spec.key]) : undefined"
+                      value-format="YYYY-MM-DD"
+                      placeholder="选择日期"
+                      style="width: 100%"
+                      @update:value="(v) => (uploadFacts[spec.key] = typeof v === 'string' ? v : '')"
+                    />
+                    <InputNumber
+                      v-else-if="spec.kind === 'number'"
+                      :id="`upload-fact-${spec.key}`"
+                      :value="uploadFacts[spec.key] === '' || uploadFacts[spec.key] === undefined || uploadFacts[spec.key] === false ? undefined : Number(uploadFacts[spec.key])"
+                      :min="0"
+                      style="width: 100%"
+                      :placeholder="spec.placeholder"
+                      @update:value="(v) => (uploadFacts[spec.key] = v === null || v === undefined ? '' : String(v))"
+                    />
+                    <Input
+                      v-else
+                      :id="`upload-fact-${spec.key}`"
+                      :value="typeof uploadFacts[spec.key] === 'boolean' ? '' : String(uploadFacts[spec.key] ?? '')"
+                      :maxlength="spec.maxLength"
+                      :placeholder="spec.placeholder"
+                      @update:value="(v) => (uploadFacts[spec.key] = String(v ?? ''))"
+                    />
+                  </template>
                 </div>
-                <template v-else>
-                  <label class="field-label" :for="`upload-fact-${spec.key}`">{{ spec.label }}</label>
-                  <Select
-                    v-if="spec.kind === 'select'"
-                    :id="`upload-fact-${spec.key}`"
-                    :value="uploadFacts[spec.key] == null ? '' : String(uploadFacts[spec.key])"
-                    style="width: 100%"
-                    @update:value="(v) => (uploadFacts[spec.key] = String(v ?? ''))"
-                  >
-                    <SelectOption v-for="option in spec.options" :key="option.value" :value="option.value">{{ option.label }}</SelectOption>
-                  </Select>
-                  <input
-                    v-else
-                    :id="`upload-fact-${spec.key}`"
-                    v-model="uploadFacts[spec.key]"
-                    class="input"
-                    :type="spec.kind"
-                    :step="spec.kind === 'number' ? 'any' : undefined"
-                    :maxlength="spec.maxLength"
-                    :placeholder="spec.placeholder"
-                  />
-                </template>
               </div>
-            </div>
-          </details>
+            </CollapsePanel>
 
-          <details class="fold-section">
-            <summary>更多高级选项（起止有效期、检索标签、PDF 选页、自定义分组号）</summary>
-            <div class="stack-sm">
-              <div class="grid-2">
-                <div class="field">
-                  <label class="field-label">有效期起</label>
-                  <DatePicker
-                    :value="uploadForm.valid_from || undefined"
-                    value-format="YYYY-MM-DD"
-                    placeholder="选择开始日期"
-                    style="width: 100%"
-                    @update:value="(v) => (uploadForm.valid_from = typeof v === 'string' ? v : '')"
-                  />
+            <CollapsePanel key="advanced" header="更多高级选项（起止有效期、检索标签、PDF 选页、自定义分组号）">
+              <div class="stack-sm">
+                <div class="grid-2">
+                  <div class="field">
+                    <label class="field-label">有效期起</label>
+                    <DatePicker
+                      :value="uploadForm.valid_from || undefined"
+                      value-format="YYYY-MM-DD"
+                      placeholder="选择开始日期"
+                      style="width: 100%"
+                      @update:value="(v) => (uploadForm.valid_from = typeof v === 'string' ? v : '')"
+                    />
+                  </div>
+                  <div class="field">
+                    <label class="field-label">有效期至</label>
+                    <DatePicker
+                      :value="uploadForm.valid_through || undefined"
+                      value-format="YYYY-MM-DD"
+                      placeholder="选择截止日期"
+                      style="width: 100%"
+                      @update:value="(v) => (uploadForm.valid_through = typeof v === 'string' ? v : '')"
+                    />
+                  </div>
                 </div>
-                <div class="field">
-                  <label class="field-label">有效期至</label>
-                  <DatePicker
-                    :value="uploadForm.valid_through || undefined"
-                    value-format="YYYY-MM-DD"
-                    placeholder="选择截止日期"
-                    style="width: 100%"
-                    @update:value="(v) => (uploadForm.valid_through = typeof v === 'string' ? v : '')"
-                  />
+                <div class="grid-2">
+                  <div class="field">
+                    <label class="field-label">检索标签（逗号分隔）</label>
+                    <Input v-model:value="uploadForm.tagsText" placeholder="例如：阴保, 国家管网" />
+                  </div>
+                  <div class="field">
+                    <label class="field-label">来源备注</label>
+                    <Input v-model:value="uploadForm.source_note" placeholder="说明原件来源" />
+                  </div>
+                </div>
+                <div class="grid-2">
+                  <div class="field">
+                    <label class="field-label">分组编号（留空自动生成）</label>
+                    <Input v-model:value="uploadForm.group_key" class="mono" placeholder="小写字母/数字/短横线" />
+                  </div>
+                  <div v-if="uploadFiles.length <= 1" class="field">
+                    <label class="field-label">PDF 选定物理页</label>
+                    <Input v-model:value="uploadForm.pagesText" placeholder="如：1,2,3" />
+                  </div>
                 </div>
               </div>
-              <div class="grid-2">
-                <div class="field">
-                  <label class="field-label">检索标签（逗号分隔）</label>
-                  <input v-model="uploadForm.tagsText" class="input" placeholder="例如：阴保, 国家管网" />
-                </div>
-                <div class="field">
-                  <label class="field-label">来源备注</label>
-                  <input v-model="uploadForm.source_note" class="input" placeholder="说明原件来源" />
-                </div>
-              </div>
-              <div class="grid-2">
-                <div class="field">
-                  <label class="field-label">分组编号（留空自动生成）</label>
-                  <input v-model="uploadForm.group_key" class="input mono" placeholder="小写字母/数字/短横线" />
-                </div>
-                <div v-if="uploadFiles.length <= 1" class="field">
-                  <label class="field-label">PDF 选定物理页</label>
-                  <input v-model="uploadForm.pagesText" class="input" placeholder="如：1,2,3" />
-                </div>
-              </div>
-            </div>
-          </details>
+            </CollapsePanel>
+          </Collapse>
         </div>
         <div class="modal-footer">
           <span v-if="uploadProgressText" class="subtle" style="margin-right: auto; font-size: 12.5px">{{ uploadProgressText }}</span>
@@ -4019,7 +3216,7 @@ onMounted(loadAll);
           <div>
             <h3 class="card-title">重命名套包</h3>
             <div class="subtle" style="font-size: 12px; margin-top: 2px">
-              将同步更新该套包内全部 {{ renameTarget.items.length }} 件资料的名称
+              将同步更新该套包内全部 {{ renameTarget.page_count }} 件资料的名称
             </div>
           </div>
           <button type="button" class="btn btn-ghost btn-sm" @click="renameTarget = null">
@@ -4030,12 +3227,11 @@ onMounted(loadAll);
           <div v-if="renameError" class="banner banner-danger" role="alert">{{ renameError }}</div>
           <div class="field">
             <label class="field-label" for="rename-group-input">套包名称</label>
-            <input
+            <Input
               id="rename-group-input"
-              v-model="renameTitle"
-              class="input"
-              maxlength="200"
-              @keydown.enter.prevent="handleSaveRename"
+              v-model:value="renameTitle"
+              :maxlength="200"
+              @pressEnter="handleSaveRename"
             />
           </div>
         </div>
@@ -4054,9 +3250,9 @@ onMounted(loadAll);
       <div class="modal-panel" style="max-width: 500px" role="dialog" aria-modal="true" aria-label="维护人员状态">
         <div class="modal-header">
           <div>
-            <h3 class="card-title">维护人员状态 · {{ personnelStatusTarget.group_title }}</h3>
+            <h3 class="card-title">维护人员状态 · {{ personnelStatusTarget.title }}</h3>
             <div class="subtle" style="font-size: 12px; margin-top: 2px">
-              同步到该人员整套 {{ personnelStatusTarget.items.length }} 件资料并刷新检索索引
+              同步到该人员整套 {{ personnelStatusTarget.page_count }} 件资料并刷新检索索引
             </div>
           </div>
           <button type="button" class="btn btn-ghost btn-sm" @click="personnelStatusTarget = null">
@@ -4086,11 +3282,10 @@ onMounted(loadAll);
           <div class="grid-2">
             <div class="field">
               <label class="field-label" for="group-curr-proj">当前在建 / 占用项目</label>
-              <input
+              <Input
                 id="group-curr-proj"
-                v-model="personnelStatusForm.current_project"
-                class="input"
-                maxlength="200"
+                v-model:value="personnelStatusForm.current_project"
+                :maxlength="200"
                 placeholder="在建占用时填写，清空则清除"
               />
             </div>
@@ -4117,121 +3312,15 @@ onMounted(loadAll);
       </div>
     </div>
 
-    <!-- Contract Sub-Items Modal (view for all users, CRUD for superadmin) -->
-    <div v-if="subItemsModal.open" class="modal-backdrop" @click.self="!subItemsModal.saving && (subItemsModal.open = false)">
-      <div
-        class="modal-panel wide"
-        role="dialog"
-        aria-modal="true"
-        aria-label="综合合同分项明细"
-        style="max-width: 780px"
-        data-testid="contract-sub-items-modal"
-      >
-        <div class="modal-header">
-          <div>
-            <h3 class="card-title">综合合同分项明细</h3>
-            <div class="subtle" style="font-size: 12px; margin-top: 2px">{{ subItemsModal.title }}</div>
-          </div>
-          <button type="button" class="btn btn-ghost btn-sm" :disabled="subItemsModal.saving" @click="subItemsModal.open = false">
-            <Icon name="x" :size="16" />
-          </button>
-        </div>
-        <div class="modal-body stack-sm" style="max-height: 64vh; overflow-y: auto">
-          <div v-if="subItemsModal.loading" class="empty-state">
-            <span class="spinner" /> 正在加载分项…
-          </div>
-          <template v-else>
-            <div class="subtle" style="font-size: 12px; margin-bottom: 6px">
-              每个分项会生成独立短向量（MaxSim 精确归并），只写“实际实施的内容”（避免写“不含某某服务”）。保存后保留历史版本快照，不改动旧标书运行。
-            </div>
-            <div v-if="!subItemsModal.rows.length" class="empty-state" style="padding: 20px">
-              暂未录入综合合同分项。
-            </div>
-            <div
-              v-for="(row, idx) in subItemsModal.rows"
-              :key="idx"
-              style="border: 1px solid var(--border-hairline); background: var(--bg-subtle); border-radius: 8px; padding: 10px 12px; margin-bottom: 8px"
-            >
-              <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px">
-                <strong style="font-size: 12.5px">分项 #{{ idx + 1 }}</strong>
-                <button
-                  v-if="isSuperadmin"
-                  type="button"
-                  class="btn btn-ghost btn-sm"
-                  style="color: var(--danger)"
-                  @click="removeSubItemRow(idx)"
-                >
-                  删除
-                </button>
-              </div>
-              <div class="grid-2" style="gap: 8px; margin-bottom: 8px">
-                <div>
-                  <div class="subtle" style="font-size: 11px; margin-bottom: 3px">专业标签</div>
-                  <input
-                    v-model="row.discipline_tag"
-                    class="input"
-                    type="text"
-                    :disabled="!isSuperadmin"
-                    placeholder="如：交流排流 / 深井阳极 / 外检测"
-                  />
-                </div>
-                <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px">
-                  <div>
-                    <div class="subtle" style="font-size: 11px; margin-bottom: 3px">分项金额（万元）</div>
-                    <input
-                      v-model="row.amount_wan"
-                      class="input"
-                      type="text"
-                      :disabled="!isSuperadmin"
-                      placeholder="选填"
-                    />
-                  </div>
-                  <div>
-                    <div class="subtle" style="font-size: 11px; margin-bottom: 3px">来源页码</div>
-                    <input
-                      v-model="row.source_pages_text"
-                      class="input"
-                      type="text"
-                      :disabled="!isSuperadmin"
-                      placeholder="如 12,13"
-                    />
-                  </div>
-                </div>
-              </div>
-              <div class="subtle" style="font-size: 11px; margin-bottom: 3px">分项内容摘要</div>
-              <textarea
-                v-model="row.title_or_summary"
-                class="input"
-                rows="2"
-                :disabled="!isSuperadmin"
-                placeholder="分项内容摘要（必填，例如：500kV高压输电走廊并行段固态去耦合器安装调试与锌带接地极施工）"
-              />
-            </div>
-            <div>
-              <button v-if="isSuperadmin" type="button" class="btn btn-secondary btn-sm" @click="addSubItemRow">
-                + 新增分项
-              </button>
-            </div>
-          </template>
-        </div>
-        <div class="modal-footer">
-          <button type="button" class="btn btn-secondary" :disabled="subItemsModal.saving" @click="subItemsModal.open = false">
-            {{ isSuperadmin ? '取消' : '关闭' }}
-          </button>
-          <button v-if="isSuperadmin" type="button" class="btn btn-primary" :disabled="subItemsModal.loading || subItemsModal.saving" @click="handleSaveSubItems">
-            <span v-if="subItemsModal.saving" class="spinner" />
-            <span>{{ subItemsModal.saving ? '正在保存并同步向量…' : '保存分项' }}</span>
-          </button>
-        </div>
-      </div>
-    </div>
-
-    <!-- Archive Maintenance Modals -->
+    <!-- Unified Multi-Tab Package / Contract Detail Modal -->
     <ArchivePackageCardModal
-      :entity="cardModalEntity"
-      @close="cardModalEntity = null"
+      :entity="cardModalState.entity"
+      :initial-tab="cardModalState.initialTab"
+      @close="cardModalState.entity = null"
       @saved="handleEntityModalSaved"
     />
+
+    <!-- Other Maintenance Modals -->
     <MonthlySocialSecurityModal
       :target="monthlySsTarget"
       @close="monthlySsTarget = null"
@@ -4266,7 +3355,7 @@ onMounted(loadAll);
       @saved="handlePdfTagsSaved"
     />
 
-    <!-- Detail & Preview Modals -->
+    <!-- Single-Material Detail & Preview Modals -->
     <CompanyMaterialDetailModal
       v-if="detailId"
       :material-id="detailId"
@@ -4291,25 +3380,25 @@ onMounted(loadAll);
 
 <style scoped>
 .fast-review-toolbar-btn {
-  background: #fffbeb;
-  border: 1px solid #f59e0b;
-  color: #b45309;
+  background: var(--warning-soft);
+  border: 1px solid var(--warning-border);
+  color: var(--warning);
   font-weight: 600;
 }
 .fast-review-toolbar-btn:hover {
-  background: #fef3c7;
-  border-color: #d97706;
-  color: #92400e;
+  background: #fcefd6;
+  border-color: #e9be72;
+  color: #854406;
 }
 .review-pill-btn {
-  border: 1px solid rgba(217, 119, 6, 0.35);
+  border: 1px solid var(--warning-border);
   cursor: pointer;
   font-weight: 600;
   transition: transform 0.12s ease, background-color 0.12s ease;
 }
 .review-pill-btn:hover {
-  background: #fde68a;
-  color: #92400e;
+  background: #fcefd6;
+  color: #854406;
   transform: translateY(-0.5px);
 }
 .review-reason-line {
@@ -4318,7 +3407,7 @@ onMounted(loadAll);
   padding: 0;
   border: 0;
   background: transparent;
-  color: #b45309;
+  color: var(--warning);
   font-size: 11.5px;
   text-align: left;
   max-width: 520px;
@@ -4329,6 +3418,6 @@ onMounted(loadAll);
 }
 .review-reason-line:hover {
   text-decoration: underline;
-  color: #92400e;
+  color: #854406;
 }
 </style>

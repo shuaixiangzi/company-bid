@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
-import { Checkbox, Select, SelectOption } from 'ant-design-vue';
+import { Checkbox, InputNumber, Select, SelectOption } from 'ant-design-vue';
 import { api, ApiError } from '@/api/client';
 import type { DriveSyncPreviewResponse, DriveSyncRootInfo } from '@/api/types';
 import Icon from '@/components/Icon.vue';
@@ -220,7 +220,7 @@ async function handleApply() {
               <div style="display: flex; align-items: center; gap: 16px; flex-wrap: wrap">
                 <div style="display: flex; align-items: center; gap: 8px">
                   <label class="field-label" style="margin: 0">热区起始年份：</label>
-                  <input v-model.number="hotSinceYear" class="input mono" type="number" min="2000" max="2035" style="width: 96px" />
+                  <InputNumber v-model:value="hotSinceYear" :min="2000" :max="2035" :precision="0" style="width: 100px" />
                 </div>
                 <Checkbox v-model:checked="hotOnly">
                   本次仅同步热区年份（跳过更早历史冷档）

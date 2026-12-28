@@ -184,6 +184,13 @@ def _read_scope(ctx, value):
     return {**source, "path": str(ctx.executor.store.resolve(artifact["path"])), "sha256": artifact["sha256"]}, scope
 
 
+def _clean_candidate_token(raw: str) -> str:
+    text = raw.strip()
+    text = re.sub(r"^[#>*\-\s]+", "", text)
+    text = text.replace("**", "").replace("__", "").strip()
+    return text
+
+
 def _candidate_fields(parsed, scope):
     candidates = []
     locations = {row["page"]: row["original_locator"] for row in scope["pages"]}
@@ -192,14 +199,23 @@ def _candidate_fields(parsed, scope):
             for block in unit["blocks"]:
                 pairs = []
                 if block["kind"] == "table":
-                    pairs = [tuple(row) for row in block["rows"] if len(row) == 2]
+                    for row in block["rows"]:
+                        if len(row) == 2:
+                            pairs.append((row[0], row[1]))
+                        elif len(row) == 4:
+                            pairs.append((row[0], row[1]))
+                            pairs.append((row[2], row[3]))
                 elif block["kind"] == "paragraph":
-                    pairs = [match.groups() for line in block["text"].splitlines()
-                             if (match := re.fullmatch(r"\s*([^：:]{1,32})\s*[：:]\s*(.{1,160})\s*", line))]
-                for label, value in pairs:
-                    if not 0 < len(label.strip()) <= 32 or not 0 < len(value.strip()) <= 160:
+                    for line in block["text"].splitlines():
+                        cleaned_line = line.replace("**", "").replace("__", "")
+                        if match := re.fullmatch(r"\s*[#>*\-\s]*([^：:]{1,32})\s*[：:]\s*(.{1,160})\s*", cleaned_line):
+                            pairs.append(match.groups())
+                for raw_label, raw_value in pairs:
+                    label = _clean_candidate_token(raw_label)
+                    value = _clean_candidate_token(raw_value)
+                    if not 0 < len(label) <= 32 or not 0 < len(value) <= 160:
                         continue
-                    candidates.append({"label": label.strip(), "value": value.strip(), "status": "pending_review",
+                    candidates.append({"label": label, "value": value, "status": "pending_review",
                                        "origin": block["origin"], "source_sha256": scope["original_sha256"],
                                        "locator": locations.get(unit["page"], block["locator"]),
                                        "reading_locator": block["locator"]})

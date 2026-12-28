@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue';
-import { Checkbox } from 'ant-design-vue';
+import { Checkbox, Input } from 'ant-design-vue';
 import { api, ApiError } from '@/api/client';
 import Icon from '@/components/Icon.vue';
 import { useToast } from '@/stores/toast';
@@ -47,6 +47,8 @@ function buildDynamicPresets(now = new Date()): { defaultPeriod: string; presets
 
 const toast = useToast();
 const selectedFile = ref<File | null>(null);
+const fileInputRef = ref<HTMLInputElement | null>(null);
+const draggingFile = ref(false);
 const dynamicPresets = ref(buildDynamicPresets());
 const period = ref(dynamicPresets.value.defaultPeriod);
 const deactivatePrevious = ref(true);
@@ -67,6 +69,16 @@ function onFileChange(event: Event) {
   const input = event.target as HTMLInputElement;
   selectedFile.value = input.files?.[0] || null;
   errorText.value = '';
+  input.value = '';
+}
+
+function onFileDrop(event: DragEvent) {
+  draggingFile.value = false;
+  const f = event.dataTransfer?.files?.[0] || null;
+  if (f) {
+    selectedFile.value = f;
+    errorText.value = '';
+  }
 }
 
 async function handleSubmit() {
@@ -125,16 +137,39 @@ async function handleSubmit() {
 
           <div class="field">
             <label class="field-label">上传最新社保证明原件（PDF / PNG / JPG）*</label>
-            <input type="file" accept=".pdf,.png,.jpg,.jpeg" @change="onFileChange" />
-            <div v-if="selectedFile" class="field-hint">已选：{{ selectedFile.name }}</div>
+            <input
+              ref="fileInputRef"
+              type="file"
+              accept=".pdf,.png,.jpg,.jpeg"
+              style="display: none"
+              @change="onFileChange"
+            />
+            <div
+              class="file-picker-trigger"
+              :class="{ dragging: draggingFile }"
+              role="button"
+              tabindex="0"
+              @click="fileInputRef?.click()"
+              @keydown.enter.prevent="fileInputRef?.click()"
+              @dragover.prevent="draggingFile = true"
+              @dragleave.prevent="draggingFile = false"
+              @drop.prevent="onFileDrop"
+            >
+              <div style="display: flex; align-items: center; gap: 8px; min-width: 0">
+                <Icon name="upload" :size="15" />
+                <span v-if="selectedFile" class="file-picker-name">{{ selectedFile.name }}</span>
+                <span v-else>点击或拖拽上传最新社保证明（PDF / PNG / JPG）</span>
+              </div>
+              <span class="subtle" style="font-size: 12px; flex-shrink: 0">{{ selectedFile ? '更换文件' : '选择文件' }}</span>
+            </div>
           </div>
 
           <div class="field">
             <label class="field-label" for="ss-period-input">社保覆盖时段 *</label>
-            <input
+            <Input
               id="ss-period-input"
-              v-model="period"
-              class="input mono"
+              v-model:value="period"
+              class="mono"
               placeholder="例如：2026-07至2026-12 或 2026-11"
             />
             <div style="display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px">
@@ -156,7 +191,7 @@ async function handleSubmit() {
 
           <div class="field">
             <label class="field-label" for="ss-note-input">备注（选填）</label>
-            <input id="ss-note-input" v-model="sourceNote" class="input" placeholder="例如：人社官网下载最新参保证明" />
+            <Input id="ss-note-input" v-model:value="sourceNote" placeholder="例如：人社官网下载最新参保证明" />
           </div>
         </div>
 
