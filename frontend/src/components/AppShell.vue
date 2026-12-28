@@ -118,6 +118,17 @@ onBeforeUnmount(() => {
           </RouterLink>
 
           <RouterLink
+            to="/projects"
+            class="topbar-link"
+            :class="{ active: isActive('/projects') }"
+            :aria-label="projectLinkLabel"
+            title="AI 写标工作台"
+          >
+            <Icon name="folder" :size="14" />
+            <span>{{ projectLinkLabel }}</span>
+          </RouterLink>
+
+          <RouterLink
             to="/audit"
             class="topbar-link"
             :class="{ active: isActive('/audit') }"
@@ -183,17 +194,6 @@ onBeforeUnmount(() => {
           >
             <Icon name="message" :size="14" />
             <span>档案助手</span>
-          </RouterLink>
-
-          <RouterLink
-            to="/projects"
-            class="topbar-link"
-            :class="{ active: isActive('/projects') }"
-            :aria-label="projectLinkLabel"
-            title="AI 写标工作台（试运行）"
-          >
-            <Icon name="folder" :size="14" />
-            <span>{{ projectLinkLabel }}</span>
           </RouterLink>
         </nav>
 

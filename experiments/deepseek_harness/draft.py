@@ -959,12 +959,86 @@ def _replace_paragraph_range(p_elem, start, end, after_text):
                 p_elem.append(elem)
 
 
+_FILLER_RUN_CHARS = frozenset(" \t\u3000\u00a0_＿﹍﹏—─")
+_UNDERSCORE_FILLER_CHARS = frozenset("_＿﹍﹏—─")
+
+
+def _visual_half_width(text: str) -> int:
+    visible = REF.sub(lambda m: m["label"] or "99", text or "")
+    return sum(2 if unicodedata.east_asian_width(ch) in {"W", "F"} else 1 for ch in visible)
+
+
+def _expand_paren_spans_over_prefix_filler(norm: str, spans: list) -> list:
+    """When an edit replaces a pure parenthesized prompt like '（项目名称）', also consume an
+    immediately preceding pure blank/underscore slot (e.g. '修改______（项目名称）' or '修改    （项目名称）')."""
+    if not spans:
+        return spans
+    asc = sorted(spans, key=lambda item: (item[0], item[1]))
+    out = []
+    for start, end, before, after, label in asc:
+        prev_end = out[-1][1] if out else 0
+        if (
+            start < end
+            and after.strip()
+            and "\n" not in after
+            and _PAREN_RE.fullmatch(before.strip())
+        ):
+            filler_start = start
+            while filler_start > prev_end and norm[filler_start - 1] in _FILLER_RUN_CHARS:
+                filler_start -= 1
+            prefix_filler = norm[filler_start:start]
+            if len(prefix_filler) >= 4 and (
+                sum(1 for ch in prefix_filler if ch in _UNDERSCORE_FILLER_CHARS) >= 2
+                or _visual_half_width(prefix_filler) >= 6
+            ):
+                start = filler_start
+                before = norm[start:end]
+        out.append((start, end, before, after, label))
+    return out
+
+
+def _absorb_adjacent_blank_filler(norm: str, ops: list[tuple[int, int, str]]) -> list[tuple[int, int, str]]:
+    """Trim redundant right-adjacent blank/underline filler so inline slot fills keep the original line width."""
+    if not ops:
+        return ops
+    asc = sorted(ops, key=lambda item: (item[0], item[1]))
+    adjusted: list[tuple[int, int, str]] = []
+    n = len(norm)
+    for idx, (start, end, after) in enumerate(asc):
+        next_start = asc[idx + 1][0] if idx + 1 < len(asc) else n
+        new_end = end
+        # Pure insertion right before a long blank/underline filler run
+        # (e.g. "投标人：" -> "投标人：青岛雅合..." right before "                           （盖单位章）")
+        if start == end and after.strip() and "\n" not in after:
+            filler_end = end
+            while filler_end < next_start and norm[filler_end] in _FILLER_RUN_CHARS:
+                filler_end += 1
+            filler_len = filler_end - end
+            filler_w = _visual_half_width(norm[end:filler_end])
+            if filler_len >= 4 and filler_w >= 4:
+                added_w = _visual_half_width(after)
+                keep_w = 2 if (filler_end < n and norm[filler_end] not in "\r\n") else 0
+                target_consume = max(0, min(added_w, filler_w - keep_w))
+                consumed = 0
+                pos = end
+                while pos < filler_end and consumed < target_consume:
+                    ch_w = 2 if unicodedata.east_asian_width(norm[pos]) in {"W", "F"} else 1
+                    if consumed + ch_w > filler_w - keep_w:
+                        break
+                    consumed += ch_w
+                    pos += 1
+                new_end = pos
+        adjusted.append((start, new_end, after))
+    return sorted(adjusted, key=lambda item: (item[0], item[1]), reverse=True)
+
+
 def _apply_surgical_paragraph_edits(p_elem, original_text, ops, *, deferred=None, approved_edits=None):
     norm = original_text.replace("\r\n", "\n")
     if not ops:
         return
     spans, _final = _resolve_and_validate_text_edits(norm, ops, deferred=deferred, approved_edits=approved_edits)
-    for start, end, after in _minimal_replacement_ops(spans):
+    spans = _expand_paren_spans_over_prefix_filler(norm, spans)
+    for start, end, after in _absorb_adjacent_blank_filler(norm, _minimal_replacement_ops(spans)):
         _replace_paragraph_range(p_elem, start, end, after)
 
 
@@ -3172,9 +3246,11 @@ def _is_signoff_aux_line(text: str) -> bool:
     return bool(_SIGNOFF_AUX_RE.match(s))
 
 
-def _is_signoff_candidate_p(block: dict) -> tuple[bool, bool]:
-    """Return (is_candidate, has_entity_line) for a plain `p` block without explicit align/indent."""
-    if block.get("type") != "p" or "align" in block or "indent_chars" in block:
+def _is_signoff_candidate_p(block: dict, *, require_unaligned: bool = True) -> tuple[bool, bool]:
+    """Return (is_candidate, has_entity_line) for a formal signoff `p` block."""
+    if block.get("type") != "p":
+        return False, False
+    if require_unaligned and ("align" in block or "indent_chars" in block):
         return False, False
     raw = (block.get("text") or "").strip()
     if not raw or REF.search(raw):
@@ -3191,13 +3267,13 @@ def _is_signoff_candidate_p(block: dict) -> tuple[bool, bool]:
     return True, has_entity
 
 
-def _detect_signoff_clusters(blocks: list[dict]) -> dict[int, tuple[bool, bool]]:
+def _detect_signoff_clusters(blocks: list[dict], *, require_unaligned: bool = True) -> dict[int, tuple[bool, bool]]:
     """Map block index -> (is_first, is_last) for contiguous formal signoff/contact/date clusters."""
     clusters: dict[int, tuple[bool, bool]] = {}
     idx = 0
     total = len(blocks)
     while idx < total:
-        ok, has_ent = _is_signoff_candidate_p(blocks[idx])
+        ok, has_ent = _is_signoff_candidate_p(blocks[idx], require_unaligned=require_unaligned)
         if not ok:
             idx += 1
             continue
@@ -3205,7 +3281,7 @@ def _detect_signoff_clusters(blocks: list[dict]) -> dict[int, tuple[bool, bool]]
         run_has_entity = has_ent
         end = idx + 1
         while end < total and len(run) < 8:
-            ok2, has_ent2 = _is_signoff_candidate_p(blocks[end])
+            ok2, has_ent2 = _is_signoff_candidate_p(blocks[end], require_unaligned=require_unaligned)
             if not ok2:
                 break
             run.append(end)
@@ -3526,10 +3602,14 @@ def _render(role,chapters,target,title,names=None,approved_edits=None):
             prev_heading_level = None
         cover_layout = _cover_layout(blocks, style, title, d.sections[-1]) if cover_chapter else {}
         signoff_clusters = (
-            _detect_signoff_clusters(blocks)
+            _detect_signoff_clusters(blocks, require_unaligned=True)
             if role == "bid" and not cover_chapter and not toc_chapter else {}
         )
-        signoff_indices = set(signoff_clusters)
+        signoff_break_clusters = (
+            _detect_signoff_clusters(blocks, require_unaligned=False)
+            if role == "bid" and not cover_chapter and not toc_chapter else {}
+        )
+        signoff_indices = set(signoff_break_clusters)
         section_signoff_indices = set()
         if role == "bid" and not cover_chapter and not toc_chapter:
             for s_idx, s_blk in enumerate(blocks):
@@ -3668,7 +3748,7 @@ def _render(role,chapters,target,title,names=None,approved_edits=None):
                     seen_evidence_in_section = True
                 elif not (previous_was_evidence and _is_trailing_note_or_todo(b)):
                     previous_was_evidence = False
-                if (i in signoff_clusters and signoff_clusters[i][1]) or i in section_signoff_indices:
+                if (i in signoff_break_clusters and signoff_break_clusters[i][1]) or i in section_signoff_indices:
                     after_signed_doc = True
                 elif not (after_signed_doc and _is_trailing_note_or_todo(b)):
                     if kind in _FORM_OR_PROOF_TYPES or kind == "source_section" or (kind == "p" and not _is_trailing_note_or_todo(b)):

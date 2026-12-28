@@ -190,6 +190,17 @@ async function handleApply() {
           <template v-else>
             <!-- PHASE 1: Configuration & Preview (hidden once apply succeeds) -->
             <template v-if="!isApplied">
+              <div
+                v-if="allFolderOptions.length <= 1 && allLedgerOptions.length === 0"
+                class="banner banner-info"
+                style="font-size: 12.5px"
+              >
+                <Icon name="folder" :size="16" />
+                <div>
+                  <strong>同步根目录已启用，但目前目录为空。</strong>
+                  请将合同扫描件文件夹及台账（<code>.xlsx</code> / <code>.csv</code>）拷贝或只读挂载至服务器同步目录（如 <code>/home/docker/app/bid-2/import/</code>），刷新后即可在下方下拉框直接选择并一键入库。
+                </div>
+              </div>
               <div class="grid-2">
                 <div class="field">
                   <label class="field-label">待扫描合同目录（严格只读）*</label>

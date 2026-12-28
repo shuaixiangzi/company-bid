@@ -823,3 +823,70 @@ def test_chinese_dash_blanks_and_llm_template_edit_verdict_flow(tmp_path: Path, 
     assert summary_err["status"] == "error_fail_closed"
     assert verdicts_err["e1"]["decision"] == "reject"
 
+
+# ---------------------------------------------------------------------------
+# 7. Universal adjacent blank/underline filler trimming & right-aligned signoff break
+# ---------------------------------------------------------------------------
+
+
+def test_surgical_edit_absorbs_adjacent_blank_and_underscore_filler():
+    from company_bid.models import DocumentStyle
+
+    src = Document()
+    src.add_paragraph("投标人：                           （盖单位章）")
+    src.add_paragraph("修改__________________（项目名称）招标项目投标文件。")
+    buf = BytesIO()
+    src.save(buf)
+    raw = buf.getvalue()
+    blocks = knowledge.Knowledge._docx_blocks(raw)
+
+    target = Document()
+    sec_info = {"source_id": "t1", "start_block": 1, "end_block": 2, "blocks": blocks}
+    draft._copy_docx_section(
+        target,
+        {
+            "type": "source_section", "source_id": "t1", "start_block": 1, "end_block": 2,
+            "edits": [
+                [1, "投标人：", "投标人：青岛雅合科技发展有限公司"],
+                [2, "（项目名称）", "管道外腐蚀试片服务项目"],
+            ],
+        },
+        Document(BytesIO(raw)),
+        sec_info,
+        style=DocumentStyle(),
+    )
+    p0 = target.paragraphs[0].text
+    p1 = target.paragraphs[1].text
+    # Trailing 27 spaces must be trimmed proportionally (leaving only a short cushion, NOT 27 spaces)
+    assert p0.startswith("投标人：青岛雅合科技发展有限公司")
+    assert p0.endswith("（盖单位章）")
+    gap_between = p0.removeprefix("投标人：青岛雅合科技发展有限公司").removesuffix("（盖单位章）")
+    assert 1 <= len(gap_between) <= 5
+    # Preceding 18 underscores before (项目名称) must be absorbed completely
+    assert p1 == "修改管道外腐蚀试片服务项目招标项目投标文件。"
+
+
+def test_consecutive_right_aligned_signed_letters_paginate_cleanly(tmp_path: Path):
+    out = tmp_path / "letters.docx"
+    chapters = [
+        ("ch10_commit", [
+            {"type": "heading", "level": 1, "text": "10、承诺书"},
+            {"type": "heading", "level": 2, "text": "10.4 无重大质量、安全、环境事故承诺书"},
+            {"type": "p", "text": "致：招标人"},
+            {"type": "p", "text": "我方承诺近三年无重大事故。"},
+            {"type": "p", "align": "right", "text": "投标人：青岛雅合科技发展有限公司（盖单位章）"},
+            {"type": "p", "align": "right", "text": "法定代表人或其委托代理人：＿＿＿＿＿＿（签字）"},
+            {"type": "p", "align": "right", "text": "____年__月__日"},
+            {"type": "heading", "level": 2, "text": "10.5 现场工作人员不可替换承诺书"},
+            {"type": "p", "text": "致：招标人"},
+            {"type": "p", "text": "我方承诺固定现场人员不随意更换。"},
+            {"type": "p", "align": "right", "text": "投标人：青岛雅合科技发展有限公司（盖单位章）"},
+            {"type": "p", "align": "right", "text": "____年__月__日"},
+        ]),
+    ]
+    draft._render("bid", chapters, out, "测试项目")
+    doc = Document(str(out))
+    p_map = {p.text.strip(): p for p in doc.paragraphs if p.text.strip()}
+    assert p_map["10.5 现场工作人员不可替换承诺书"].paragraph_format.page_break_before is True
+
+
